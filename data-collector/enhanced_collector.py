@@ -1,70 +1,148 @@
-import os
+import hashlib
+import hmac
 import json
+import math
+import os
 import time
-from flask import Flask, request, Response, jsonify
+from datetime import datetime, timezone
+from pathlib import Path
+from flask import Flask, request, Response
 import requests
 import redis
 from tenacity import retry, stop_after_attempt, wait_exponential
-from datetime import datetime
 import logging
 
 # Enhanced Data Collector with Real-World Integration Support
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis-stack")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
-API_KEY = os.getenv("API_KEY", None)  # Optional API key for security
+DEMO_UPSTREAM_URL = os.getenv("DEMO_UPSTREAM_URL", "").rstrip("/")
+
+
+def load_api_key():
+    key = os.getenv("API_KEY")
+    if key_file := os.getenv("API_KEY_FILE"):
+        try:
+            key = Path(key_file).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            raise RuntimeError("API_KEY_FILE could not be read as UTF-8") from None
+    if not (key and key.strip()):
+        if os.getenv("REQUIRE_API_KEY") == "1":
+            raise RuntimeError("API_KEY is required when REQUIRE_API_KEY=1")
+        return None
+    return key
+
+
+API_KEY = load_api_key()
+
+MAX_BODY_BYTES = 256 * 1024
+MAX_BATCH_RECORDS = 100
+IDEMPOTENCY_TTL = 24 * 60 * 60
+SKETCHES = {
+    "service-calls": "CF.INFO",
+    "endpoint-frequency": "CMS.INFO",
+    "status-codes": "CMS.INFO",
+    "response-times": "CMS.INFO",
+    "business-metrics": "CMS.INFO",
+}
+STREAM_LIMITS = {
+    "detailed-metrics": 10_000,
+    "business-metrics-stream": 10_000,
+    "log-metrics-stream": 10_000,
+    "anomaly-alerts": 100,
+}
+REDIS_CHECKS = {**SKETCHES, **dict.fromkeys(STREAM_LIMITS, "XLEN")}
+SUCCESS_MESSAGES = {
+    "application": "Metrics received and processed",
+    "business": "Business metrics received and processed",
+    "log": "Log metrics received and processed",
+}
+
+# Redis scripts serialize concurrent requests. A digest-only marker precedes
+# writes so a script error after a partial write cannot admit the same retry.
+INGEST_SCRIPT = """
+local digest = ARGV[1]
+local cached_key
+if digest ~= '' then
+    cached_key = KEYS[#KEYS]
+    local cached = redis.call('GET', cached_key)
+    if cached then
+        if cached:sub(1, #digest) ~= digest then
+            return {'conflict'}
+        end
+        if #cached == #digest then
+            return {'unavailable'}
+        end
+        return {'success', cached:sub(#digest + 1)}
+    end
+end
+
+if ARGV[4] == '' then
+    return {'invalid', ARGV[3]}
+end
+local commands = cjson.decode(ARGV[4])
+for index, check in ipairs(cjson.decode(ARGV[5])) do
+    redis.call(check, KEYS[index])
+end
+if cached_key then
+    redis.call('SET', cached_key, digest, 'EX', ARGV[2])
+end
+for _, command in ipairs(commands) do
+    redis.call(unpack(command))
+end
+if cached_key then
+    redis.call('SET', cached_key, digest .. ARGV[3], 'KEEPTTL')
+end
+return {'success', ARGV[3]}
+"""
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES + 1
 logging.basicConfig(level=logging.INFO)
+started_at = time.monotonic()
 
 
 def get_redis_client() -> redis.Redis:
-    return redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+    return redis.Redis(
+        host=REDIS_HOST, port=REDIS_PORT, decode_responses=True,
+        socket_connect_timeout=2, socket_timeout=2,
+    )
 
 
-def validate_api_key(req):
-    """Validate API key if configured"""
-    if not API_KEY:
-        return True
+@app.before_request
+def authorize():
+    if API_KEY and request.endpoint in {"ingest", "get_config", "prometheus_metrics", "forward"}:
+        auth = request.headers.get("Authorization", "")
+        expected = hashlib.sha256(f"Bearer {API_KEY}".encode()).digest()
+        actual = hashlib.sha256(auth.encode()).digest()
+        if not hmac.compare_digest(actual, expected):
+            return {"error": "Invalid API key"}, 401
 
-    auth_header = req.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return False
 
-    return auth_header[7:] == API_KEY
+@app.errorhandler(413)
+def oversized_request(_):
+    return {"error": "JSON payload exceeds 256 KiB"}, 413
 
 
 @retry(
     stop=stop_after_attempt(5), wait=wait_exponential(multiplier=0.5, min=0.5, max=5)
 )
 def init_structures(r: redis.Redis) -> None:
-    try:
-        r.execute_command("CF.RESERVE", "service-calls", 1000000)
-    except redis.ResponseError:
-        pass
-    try:
-        r.execute_command("CMS.INITBYDIM", "endpoint-frequency", 100000, 10)
-    except redis.ResponseError:
-        pass
-    try:
-        r.execute_command("CMS.INITBYDIM", "status-codes", 100000, 10)
-    except redis.ResponseError:
-        pass
-    try:
-        r.execute_command("CMS.INITBYDIM", "response-times", 100000, 10)
-    except redis.ResponseError:
-        pass
-    try:
-        r.execute_command("CMS.INITBYDIM", "business-metrics", 100000, 10)
-    except redis.ResponseError:
-        pass
+    for key, info in SKETCHES.items():
+        try:
+            if info == "CF.INFO":
+                r.execute_command("CF.RESERVE", key, 1_000_000)
+            else:
+                r.execute_command("CMS.INITBYDIM", key, 100_000, 10)
+        except redis.ResponseError:
+            r.execute_command(info, key)
 
 
 redis_client = get_redis_client()
 try:
     init_structures(redis_client)
-except Exception as e:
-    print(f"Failed to initialize Redis structures: {e}")
+except Exception:
+    app.logger.warning("Failed to initialize Redis structures")
 
 
 @app.route("/")
@@ -93,18 +171,21 @@ def root():
 @app.route("/health")
 def health_check():
     try:
-        redis_client.ping()
+        with redis_client.pipeline(transaction=False) as checks:
+            for key, command in REDIS_CHECKS.items():
+                checks.execute_command(command, key)
+            checks.execute()
         return {
             "status": "healthy",
             "redis": "connected",
             "timestamp": time.time(),
             "version": "2.0.0",
         }
-    except Exception as e:
+    except redis.RedisError:
         return {
             "status": "unhealthy",
-            "redis": "disconnected",
-            "error": str(e),
+            "redis": "unavailable",
+            "error": "Redis ingestion structures are unavailable",
             "timestamp": time.time(),
         }, 503
 
@@ -112,11 +193,15 @@ def health_check():
 @app.route("/config")
 def get_config():
     """Get current system configuration"""
+    try:
+        connected = bool(redis_client.ping())
+    except redis.RedisError:
+        return {"error": "Redis unavailable"}, 503
     return {
         "redis": {
             "host": REDIS_HOST,
             "port": REDIS_PORT,
-            "connected": True if redis_client.ping() else False,
+            "connected": connected,
         },
         "security": {"api_key_required": API_KEY is not None},
         "structures": {
@@ -129,314 +214,228 @@ def get_config():
     }
 
 
-@app.route("/api/metrics", methods=["POST"])
-def receive_metrics():
-    """
-    Receive custom application metrics
+def json_number(value):
+    # Both JSON numeric overflow and nonstandard NaN/Infinity tokens come through here.
+    if not math.isfinite(float(value)):
+        raise ValueError("JSON numbers must be finite")
+    return int(value) if value.lstrip("-").isdigit() else float(value)
 
-    Example payload:
-    {
-        "service": "user-service",
-        "endpoint": "GET:/api/users",
-        "metrics": {
-            "response_time": 150,
-            "status_code": 200,
-            "payload_size": 1024
-        },
-        "timestamp": "2024-01-20T10:30:00Z"
-    }
-    """
-    if not validate_api_key(request):
-        return jsonify({"error": "Invalid API key"}), 401
 
+def json_object(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("JSON object keys must be unique")
+    return data
+
+
+def object_field(record, name):
+    value = record.get(name, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be an object")
+    return value
+
+
+def text_field(record, name, *, default=None, limit=128):
+    value = record.get(name, default)
+    if (not isinstance(value, str) or not value.strip() or len(value) > limit
+            or not value.isprintable()):
+        raise ValueError(f"{name} must be printable text of 1 to {limit} characters")
+    return value
+
+
+def is_number(value):
+    return type(value) in (int, float)
+
+
+def stream_add(key, fields):
+    flattened = [value for item in fields.items() for value in item]
+    return ["XADD", key, "MAXLEN", STREAM_LIMITS[key], "*", *flattened]
+
+
+def prepare_record(kind, record):
+    if not isinstance(record, dict):
+        raise ValueError("record must be an object")
+    timestamp = text_field(
+        record, "timestamp", default=datetime.now(timezone.utc).isoformat(), limit=64
+    )
     try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"error": "JSON payload required"}), 400
+        if timestamp[10:11] != "T":
+            raise ValueError
+        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        timestamp = parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError):
+        raise ValueError("timestamp must be an ISO 8601 datetime") from None
 
-        service = data.get("service", "unknown")
-        endpoint = data.get("endpoint", "unknown")
-        metrics = data.get("metrics", {})
-        timestamp = data.get("timestamp", datetime.utcnow().isoformat())
-
-        # Update Redis structures
-        endpoint_key = f"{endpoint}"
-        status_code = str(metrics.get("status_code", 200))
+    if kind == "application":
+        service = text_field(record, "service")
+        endpoint = text_field(record, "endpoint", limit=512).split("?", 1)[0].split("#", 1)[0]
+        if not endpoint.strip():
+            raise ValueError("endpoint must contain a route label")
+        metrics = object_field(record, "metrics")
+        if "metrics" not in record or len(metrics) > 32:
+            raise ValueError("metrics must contain at most 32 measurements")
+        status = metrics.get("status_code", 200)
+        if type(status) is not int or not 100 <= status <= 599:
+            raise ValueError("status_code must be an integer from 100 to 599")
+        for name in ("response_time", "payload_size"):
+            value = metrics.get(name, 0)
+            if not is_number(value) or value < 0:
+                raise ValueError(f"{name} must be a non-negative number")
         response_time = metrics.get("response_time", 0)
-
-        # Track service communication (if source service provided)
-        source_service = data.get("source_service")
-        if source_service:
-            redis_client.execute_command(
-                "CF.ADD", "service-calls", f"{source_service}:{service}"
-            )
-
-        # Track endpoint frequency
-        redis_client.execute_command(
-            "CMS.INCRBY", "endpoint-frequency", endpoint_key, 1
-        )
-
-        # Track status codes
-        redis_client.execute_command("CMS.INCRBY", "status-codes", status_code, 1)
-
-        # Track response times (bucketed)
-        time_bucket = (
-            "fast"
-            if response_time < 100
-            else "medium" if response_time < 500 else "slow"
-        )
-        redis_client.execute_command("CMS.INCRBY", "response-times", time_bucket, 1)
-
-        # Store additional metrics as JSON in a stream for detailed analysis
-        redis_client.xadd(
-            "detailed-metrics",
-            {
-                "service": service,
-                "endpoint": endpoint,
-                "metrics": json.dumps(metrics),
-                "timestamp": timestamp,
-            },
-        )
-
-        logging.info(f"Received metrics from {service} - {endpoint} - {status_code}")
-
-        return jsonify(
-            {
-                "status": "success",
-                "message": "Metrics received and processed",
-                "timestamp": time.time(),
-            }
-        )
-
-    except Exception as e:
-        logging.error(f"Error processing metrics: {e}")
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/business-metrics", methods=["POST"])
-def receive_business_metrics():
-    """
-    Receive business-level metrics for anomaly detection
-
-    Example payload:
-    {
-        "metric_name": "daily_revenue",
-        "value": 45000,
-        "expected_range": [40000, 60000],
-        "timestamp": "2024-01-20T00:00:00Z",
-        "metadata": {
-            "currency": "USD",
-            "region": "US-WEST"
+        measurements = {
+            name: value for name, value in metrics.items()
+            if 0 < len(name) <= 64 and name.isprintable() and is_number(value)
         }
-    }
-    """
-    if not validate_api_key(request):
-        return jsonify({"error": "Invalid API key"}), 401
 
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"error": "JSON payload required"}), 400
+        commands = []
+        if "source_service" in record:
+            source = text_field(record, "source_service")
+            commands.append(["CF.ADDNX", "service-calls", f"{source}:{service}"])
+        bucket = "fast" if response_time < 100 else "medium" if response_time < 500 else "slow"
+        commands.extend([
+            ["CMS.INCRBY", "endpoint-frequency", endpoint, 1],
+            ["CMS.INCRBY", "status-codes", str(status), 1],
+            ["CMS.INCRBY", "response-times", bucket, 1],
+            stream_add("detailed-metrics", {
+                "service": service, "endpoint": endpoint,
+                "metrics": json.dumps(measurements), "timestamp": timestamp,
+            }),
+        ])
+        return commands, {}
 
-        metric_name = data.get("metric_name")
-        value = data.get("value")
-        expected_range = data.get("expected_range", [])
-        timestamp = data.get("timestamp", datetime.utcnow().isoformat())
-        metadata = data.get("metadata", {})
-
-        if not metric_name or value is None:
-            return jsonify({"error": "metric_name and value are required"}), 400
-
-        # Track business metric frequency
-        redis_client.execute_command("CMS.INCRBY", "business-metrics", metric_name, 1)
-
-        # Store detailed business metrics
-        redis_client.xadd(
-            "business-metrics-stream",
-            {
-                "metric_name": metric_name,
-                "value": str(value),
-                "expected_range": json.dumps(expected_range),
-                "metadata": json.dumps(metadata),
-                "timestamp": timestamp,
-            },
-        )
-
-        # Check for immediate anomalies
-        anomaly_detected = False
-        if expected_range and len(expected_range) == 2:
-            min_val, max_val = expected_range
-            if value < min_val or value > max_val:
-                anomaly_detected = True
-                redis_client.publish(
-                    "alerts",
-                    f"Business metric anomaly: {metric_name} = {value} (expected: {min_val}-{max_val})",
-                )
-
-        logging.info(f"Business metric received: {metric_name} = {value}")
-
-        return jsonify(
-            {
-                "status": "success",
-                "message": "Business metrics received and processed",
-                "anomaly_detected": anomaly_detected,
-                "timestamp": time.time(),
-            }
-        )
-
-    except Exception as e:
-        logging.error(f"Error processing business metrics: {e}")
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/logs", methods=["POST"])
-def receive_logs():
-    """
-    Receive log-based metrics for anomaly detection
-
-    Example payload:
-    {
-        "log_level": "ERROR",
-        "message": "Database connection timeout",
-        "service": "payment-service",
-        "timestamp": "2024-01-20T10:30:00Z",
-        "context": {
-            "user_id": "12345",
-            "transaction_id": "tx_789"
-        }
-    }
-    """
-    if not validate_api_key(request):
-        return jsonify({"error": "Invalid API key"}), 401
-
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"error": "JSON payload required"}), 400
-
-        log_level = data.get("log_level", "INFO")
-        message = data.get("message", "")
-        service = data.get("service", "unknown")
-        timestamp = data.get("timestamp", datetime.utcnow().isoformat())
-        context = data.get("context", {})
-
-        # Track log levels by service
-        log_key = f"{service}:{log_level}"
-        redis_client.execute_command("CMS.INCRBY", "endpoint-frequency", log_key, 1)
-
-        # Store detailed logs
-        redis_client.xadd(
-            "log-metrics-stream",
-            {
-                "log_level": log_level,
-                "message": message,
-                "service": service,
-                "context": json.dumps(context),
-                "timestamp": timestamp,
-            },
-        )
-
-        # Alert on ERROR/FATAL logs
-        if log_level in ["ERROR", "FATAL", "CRITICAL"]:
-            redis_client.publish(
-                "alerts", f"Critical log detected in {service}: {log_level} - {message}"
-            )
-
-        logging.info(f"Log received from {service}: {log_level}")
-
-        return jsonify(
-            {
-                "status": "success",
-                "message": "Log metrics received and processed",
-                "timestamp": time.time(),
-            }
-        )
-
-    except Exception as e:
-        logging.error(f"Error processing logs: {e}")
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/batch", methods=["POST"])
-def receive_batch_metrics():
-    """
-    Receive multiple metrics in a single request for efficiency
-
-    Example payload:
-    {
-        "metrics": [
-            {
-                "type": "application",
-                "service": "user-service",
-                "endpoint": "GET:/api/users",
-                "metrics": {"response_time": 150, "status_code": 200}
-            },
-            {
-                "type": "business",
-                "metric_name": "login_count",
-                "value": 1500
-            }
+    if kind == "business":
+        name = text_field(record, "metric_name")
+        service = text_field(record, "service") if "service" in record else None
+        value = record.get("value")
+        if not is_number(value):
+            raise ValueError("value must be a number")
+        expected = record.get("expected_range", [])
+        if (not isinstance(expected, list) or len(expected) not in (0, 2)
+                or (expected and (not all(map(is_number, expected)) or expected[0] > expected[1]))):
+            raise ValueError("expected_range must be empty or contain an ordered numeric pair")
+        object_field(record, "metadata")
+        anomaly = bool(expected and not expected[0] <= value <= expected[1])
+        commands = [
+            ["CMS.INCRBY", "business-metrics", name, 1],
+            stream_add("business-metrics-stream", {
+                "metric_name": name, "value": str(value),
+                "expected_range": json.dumps(expected), "timestamp": timestamp,
+            }),
         ]
-    }
-    """
-    if not validate_api_key(request):
-        return jsonify({"error": "Invalid API key"}), 401
+        if anomaly:
+            commands.append(stream_add("anomaly-alerts", {
+                "message": "Business metric outside expected range",
+                "severity": "high", "kind": "rule", "source": "business-rule",
+                **({"service": service} if service is not None else {}),
+            }))
+        return commands, {"anomaly_detected": anomaly}
+
+    if kind == "log":
+        level = text_field(record, "log_level", limit=16).upper()
+        if level not in {"TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "WARNING", "ERROR",
+                         "FATAL", "CRITICAL", "ALERT", "EMERGENCY"}:
+            raise ValueError("log_level is invalid")
+        service = text_field(record, "service")
+        message = record.get("message", "")
+        if not isinstance(message, str) or len(message) > 8192:
+            raise ValueError("message must be text of at most 8192 characters")
+        object_field(record, "context")
+        commands = [
+            ["CMS.INCRBY", "endpoint-frequency", f"{service}:{level}", 1],
+            stream_add("log-metrics-stream", {
+                "log_level": level, "service": service, "timestamp": timestamp,
+            }),
+        ]
+        if level in {"ERROR", "FATAL", "CRITICAL", "ALERT", "EMERGENCY"}:
+            commands.append(stream_add("anomaly-alerts", {
+                "message": "Critical application log detected",
+                "severity": "high", "kind": "rule", "source": "log-rule", "service": service,
+            }))
+        return commands, {}
+
+    raise ValueError("type must be application, business, or log")
+
+
+@app.post("/api/metrics", defaults={"kind": "application"})
+@app.post("/api/business-metrics", defaults={"kind": "business"})
+@app.post("/api/logs", defaults={"kind": "log"})
+@app.post("/api/batch", defaults={"kind": "batch"})
+def ingest(kind):
+    if not request.is_json:
+        return {"error": "Content-Type must be application/json"}, 415
+
+    idempotency_key = request.headers.get("Idempotency-Key")
+    if idempotency_key is not None and (
+        not 1 <= len(idempotency_key) <= 128
+        or not all(33 <= ord(char) <= 126 for char in idempotency_key)
+    ):
+        return {"error": "Idempotency-Key must have 1 to 128 visible ASCII characters"}, 400
 
     try:
-        data = request.get_json()
-        if not data or "metrics" not in data:
-            return jsonify({"error": "JSON payload with 'metrics' array required"}), 400
-
-        processed = 0
-        errors = []
-
-        for i, metric in enumerate(data["metrics"]):
-            try:
-                metric_type = metric.get("type", "application")
-
-                if metric_type == "application":
-                    # Process as application metric
-                    service = metric.get("service", "unknown")
-                    endpoint = metric.get("endpoint", "unknown")
-                    metrics = metric.get("metrics", {})
-
-                    status_code = str(metrics.get("status_code", 200))
-                    redis_client.execute_command(
-                        "CMS.INCRBY", "endpoint-frequency", endpoint, 1
-                    )
-                    redis_client.execute_command(
-                        "CMS.INCRBY", "status-codes", status_code, 1
-                    )
-
-                elif metric_type == "business":
-                    # Process as business metric
-                    metric_name = metric.get("metric_name")
-                    value = metric.get("value")
-
-                    if metric_name and value is not None:
-                        redis_client.execute_command(
-                            "CMS.INCRBY", "business-metrics", metric_name, 1
-                        )
-
-                processed += 1
-
-            except Exception as e:
-                errors.append(f"Metric {i}: {str(e)}")
-
-        logging.info(f"Batch processed: {processed} metrics, {len(errors)} errors")
-
-        return jsonify(
-            {
-                "status": "success",
-                "processed": processed,
-                "errors": errors,
-                "timestamp": time.time(),
-            }
+        raw = request.stream.read(MAX_BODY_BYTES + 1)
+        if len(raw) > MAX_BODY_BYTES:
+            return {"error": "JSON payload exceeds 256 KiB"}, 413
+        data = json.loads(
+            raw.decode("utf-8"), parse_float=json_number, parse_int=json_number,
+            parse_constant=json_number, object_pairs_hook=json_object,
         )
+        canonical = json.dumps(
+            data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    except (ValueError, RecursionError, OverflowError):
+        return {"error": "Malformed JSON payload"}, 400
 
-    except Exception as e:
-        logging.error(f"Error processing batch metrics: {e}")
-        return jsonify({"error": str(e)}), 500
+    try:
+        if not isinstance(data, dict):
+            raise ValueError("JSON payload must be an object")
+        if kind == "batch":
+            records = data.get("metrics")
+            if not isinstance(records, list) or not 1 <= len(records) <= MAX_BATCH_RECORDS:
+                raise ValueError("metrics must be an array with 1 to 100 records")
+            commands = []
+            for index, record in enumerate(records):
+                try:
+                    record_kind = record.get("type", "application") if isinstance(record, dict) else None
+                    writes, _ = prepare_record(record_kind, record)
+                except ValueError as error:
+                    raise ValueError(f"metrics[{index}]: {error}") from None
+                commands.extend(writes)
+            result = {"processed": len(records), "errors": []}
+        else:
+            commands, result = prepare_record(kind, data)
+            result["message"] = SUCCESS_MESSAGES[kind]
+        result.update(status="success", timestamp=time.time())
+    except ValueError as error:
+        result = {"error": str(error)}
+        if idempotency_key is None:
+            return result, 400
+        commands = None
+
+    keys = list(REDIS_CHECKS)
+    digest = ""
+    if idempotency_key is not None:
+        keys.append("collector:ingest:" + hashlib.sha256(idempotency_key.encode()).hexdigest())
+        digest = hashlib.sha256(f"{kind}\0".encode() + canonical).hexdigest()
+    try:
+        response = redis_client.eval(
+            INGEST_SCRIPT, len(keys), *keys, digest, IDEMPOTENCY_TTL,
+            json.dumps(result),
+            json.dumps(commands, ensure_ascii=False) if commands is not None else "",
+            json.dumps(list(REDIS_CHECKS.values())),
+        )
+        if response[0] == "conflict":
+            return {"error": "Idempotency-Key already used with a different payload"}, 409
+        if response[0] == "success":
+            return Response(response[1], mimetype="application/json")
+        if response[0] == "invalid":
+            return Response(response[1], status=400, mimetype="application/json")
+    except redis.RedisError:
+        app.logger.warning("Redis ingestion unavailable")
+        if commands is None:
+            return result, 400
+    return {"error": "Ingestion unavailable"}, 503
 
 
 @app.route("/metrics")
@@ -454,31 +453,31 @@ def prometheus_metrics():
         fingerprints_count = redis_client.xlen("system-fingerprints")
         detailed_metrics_count = redis_client.xlen("detailed-metrics")
 
-        metrics_text = f"""# HELP anomaly_detector_endpoint_requests_total Total endpoint requests processed
-# TYPE anomaly_detector_endpoint_requests_total counter
-anomaly_detector_endpoint_requests_total {endpoint_count}
+        metrics_text = f"""# HELP anomaly_detector_endpoint_events_total Total application requests and log events counted in the endpoint sketch
+# TYPE anomaly_detector_endpoint_events_total counter
+anomaly_detector_endpoint_events_total {endpoint_count}
 
-# HELP anomaly_detector_status_events_total Total status code events processed  
+# HELP anomaly_detector_status_events_total Total status code events processed
 # TYPE anomaly_detector_status_events_total counter
 anomaly_detector_status_events_total {status_count}
 
-# HELP anomaly_detector_fingerprints_total Total system fingerprints generated
-# TYPE anomaly_detector_fingerprints_total counter
-anomaly_detector_fingerprints_total {fingerprints_count}
+# HELP anomaly_detector_fingerprints_entries Current system fingerprint stream length
+# TYPE anomaly_detector_fingerprints_entries gauge
+anomaly_detector_fingerprints_entries {fingerprints_count}
 
-# HELP anomaly_detector_detailed_metrics_total Total detailed metrics stored
-# TYPE anomaly_detector_detailed_metrics_total counter
-anomaly_detector_detailed_metrics_total {detailed_metrics_count}
+# HELP anomaly_detector_detailed_metrics_entries Current application metrics stream length
+# TYPE anomaly_detector_detailed_metrics_entries gauge
+anomaly_detector_detailed_metrics_entries {detailed_metrics_count}
 
 # HELP anomaly_detector_uptime_seconds Uptime in seconds
 # TYPE anomaly_detector_uptime_seconds gauge
-anomaly_detector_uptime_seconds {time.time()}
+anomaly_detector_uptime_seconds {time.monotonic() - started_at}
 """
 
         return Response(metrics_text, mimetype="text/plain")
 
-    except Exception as e:
-        return Response(f"# Error generating metrics: {e}", mimetype="text/plain"), 500
+    except redis.RedisError:
+        return Response("# Redis metrics unavailable\n", mimetype="text/plain"), 503
 
 
 # Legacy endpoint for backward compatibility
@@ -506,12 +505,15 @@ def forward(target_service: str, target_path: str):
             content_type="application/json",
         )
 
+    if not DEMO_UPSTREAM_URL or target_service != "service-b":
+        return {"error": "Demo upstream unavailable for this service"}, 404
+
     method = request.method
     source_service = "service-a"
-    target_url = f"http://{target_service}:3000/{target_path}"
+    target_url = f"{DEMO_UPSTREAM_URL}/{target_path}"
 
     try:
-        upstream = requests.request(method, target_url, timeout=5)
+        upstream = requests.request(method, target_url, timeout=5, allow_redirects=False)
         status_code = upstream.status_code
         endpoint_key = f"{method}:{'/' + target_path.strip('/')}"
 

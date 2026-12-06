@@ -1,10 +1,29 @@
 services:
   redis-stack:
-    image: redislabs/redismod:latest
+    image: redislabs/redismod@sha256:f8e639450a5c4c62834e4c5e7643119c9e132ea5e5b65c63ac61e72ceef26ba2
+    platform: linux/amd64
     container_name: redis-stack
-    ports:
-      - "6379:6379"
-      - "8001:8001"
+    command:
+      - --appendonly
+      - "yes"
+      - --loadmodule
+      - /usr/lib/redis/modules/redisai.so
+      - --loadmodule
+      - /usr/lib/redis/modules/redisearch.so
+      - --loadmodule
+      - /usr/lib/redis/modules/redisgraph.so
+      - --loadmodule
+      - /usr/lib/redis/modules/redistimeseries.so
+      - --loadmodule
+      - /usr/lib/redis/modules/rejson.so
+      - --loadmodule
+      - /usr/lib/redis/modules/redisbloom.so
+      - --loadmodule
+      - /usr/lib/redis/modules/redisgears.so
+      - Plugin
+      - /var/opt/redislabs/modules/rg/plugin/gears_python.so
+    volumes:
+      - redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -16,6 +35,7 @@ services:
   redis-gears:
     build: ./redis-gears
     container_name: redis-gears
+    profiles: ["gears-demo"]
     environment:
       - REDIS_HOST=redis-stack
       - REDIS_PORT=6379
@@ -24,13 +44,13 @@ services:
         condition: service_healthy
     networks:
       - app-network
-    restart: unless-stopped
+    restart: "no"
 
   service-b:
     build: ./service-b
     container_name: service-b
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       redis-stack:
         condition: service_healthy
@@ -41,15 +61,37 @@ services:
     build: ./data-collector
     container_name: data-collector
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     environment:
       - REDIS_HOST=redis-stack
       - REDIS_PORT=6379
+      - DEMO_UPSTREAM_URL=http://service-b:3000
     depends_on:
       redis-stack:
         condition: service_healthy
       service-b:
         condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks:
+      - app-network
+
+  sdk-collector:
+    profiles: ["sdk"]
+    build: ./data-collector
+    command: ["python", "enhanced_collector.py"]
+    ports:
+      - "127.0.0.1:5001:4000"
+    environment:
+      - REDIS_HOST=redis-stack
+      - REDIS_PORT=6379
+      - API_KEY=${ANOMALY_API_KEY:-}
+    depends_on:
+      redis-stack:
+        condition: service_healthy
     networks:
       - app-network
 
@@ -57,13 +99,17 @@ services:
     build: ./service-a
     container_name: service-a
     depends_on:
-      - data-collector
+      data-collector:
+        condition: service_healthy
     networks:
       - app-network
     environment:
       - DATA_COLLECTOR_URL=http://data-collector:4000
-      - ERROR_ONLY=0
-      - ERROR_PROB=0.3
+      - DEMO_MODE=${DEMO_MODE:-baseline}
+      - DEMO_INTERVAL_MS=${DEMO_INTERVAL_MS:-1000}
+      - DEMO_SEED=${DEMO_SEED:-1}
+      - ERROR_ONLY=${ERROR_ONLY:-0}
+      - ERROR_PROB=${ERROR_PROB:-0.3}
 
   aggregator:
     build: ./aggregator
@@ -71,9 +117,9 @@ services:
     environment:
       - REDIS_HOST=redis-stack
       - REDIS_PORT=6379
-      - INTERVAL_SECONDS=1
+      - INTERVAL_SECONDS=${INTERVAL_SECONDS:-5}
     depends_on:
-      redis-stack:
+      data-collector:
         condition: service_healthy
     networks:
       - app-network
@@ -84,7 +130,7 @@ services:
     environment:
       - REDIS_HOST=redis-stack
       - REDIS_PORT=6379
-      - TRAINING_TARGET=4
+      - TRAINING_TARGET=${TRAINING_TARGET:-4}
     depends_on:
       redis-stack:
         condition: service_healthy
@@ -95,7 +141,7 @@ services:
     build: ./dashboard-bff
     container_name: dashboard-bff
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - REDIS_HOST=redis-stack
       - REDIS_PORT=6379
@@ -103,6 +149,11 @@ services:
     depends_on:
       redis-stack:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     networks:
       - app-network
 
@@ -110,12 +161,16 @@ services:
     build: ./dashboard-ui
     container_name: dashboard-ui
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     depends_on:
-      - dashboard-bff
+      dashboard-bff:
+        condition: service_healthy
     networks:
       - app-network
 
 networks:
   app-network:
     driver: bridge
+
+volumes:
+  redis-data:

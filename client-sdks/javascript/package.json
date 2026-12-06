@@ -4,9 +4,14 @@
   "description": "JavaScript/Node.js client SDK for AI Anomaly Detector",
   "main": "anomaly-client.js",
   "scripts": {
-    "test": "jest",
+    "test": "jest --testNamePattern=\"^(?!.*Integration Tests)\"",
+    "test:integration": "jest --testNamePattern=\"Integration Tests\"",
+    "test:all": "jest",
     "lint": "eslint anomaly-client.js",
     "example": "node anomaly-client.js"
+  },
+  "jest": {
+    "watchman": false
   },
   "keywords": [
     "anomaly",

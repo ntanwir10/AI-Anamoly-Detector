@@ -1,5 +1,6 @@
+import { setTimeout as delay } from "node:timers/promises";
 import express from "express";
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { createClient } from "redis";
 
 const app = express();
@@ -21,7 +22,7 @@ app.use((req, res, next) => {
 });
 const wsPort = parseInt(process.env.WS_PORT || "8080", 10);
 
-const server = app.listen(wsPort, () => {
+const server = app.listen(wsPort, process.env.WS_HOST, () => {
   console.log(`dashboard-bff listening on ${wsPort}`);
 });
 
@@ -30,6 +31,11 @@ const wss = new WebSocketServer({ server });
 
 // Log WebSocket connections
 wss.on("connection", (ws) => {
+  ws.on("error", () => console.error("WebSocket error"));
+  if (!alertReaderHealthy()) {
+    ws.close(1013);
+    return;
+  }
   console.log(`WebSocket client connected. Total clients: ${wss.clients.size}`);
 
   ws.on("close", () => {
@@ -37,89 +43,130 @@ wss.on("connection", (ws) => {
       `WebSocket client disconnected. Total clients: ${wss.clients.size}`
     );
   });
-
-  ws.on("error", (error) => {
-    console.error("WebSocket error:", error);
-  });
 });
 
-// Redis subscriber
+const alertStream = "anomaly-alerts";
+const fingerprintStream = process.env.FINGERPRINT_STREAM || "system-fingerprints";
+const detectorKey = fingerprintStream === "system-fingerprints"
+  ? "anomaly-detector:v1:status"
+  : `anomaly-detector:v1:${fingerprintStream}:status`;
+const alertLimit = 100;
+const readBlockMs = 1000;
 const redisHost = process.env.REDIS_HOST || "redis-stack";
 const redisPort = parseInt(process.env.REDIS_PORT || "6379", 10);
-const sub = createClient({ url: `redis://${redisHost}:${redisPort}` });
-const redisClient = createClient({ url: `redis://${redisHost}:${redisPort}` });
+const redisClient = createClient({
+  url: `redis://${redisHost}:${redisPort}`,
+  disableOfflineQueue: true,
+});
+const alertReader = redisClient.duplicate();
+let lastAlertRead = -Infinity;
+alertReader.on("error", () => {
+  markAlertReaderUnavailable();
+  console.error("Redis alert reader connection error");
+});
+redisClient.on("error", () => console.error("Redis read client error"));
 
-// Store recent anomalies in memory
-const recentAnomalies = [];
+function alertReaderHealthy() {
+  return alertReader.isReady && performance.now() - lastAlertRead < 3 * readBlockMs;
+}
 
-// Initialize Redis connections
-async function initializeRedis() {
-  try {
-    await sub.connect();
-    console.log("Redis subscriber connected and listening on alerts channel");
-
-    await redisClient.connect();
-    console.log("Redis client connected for data reading");
-
-    // Subscribe to anomaly alerts
-    await sub.subscribe("alerts", (message) => {
-      console.log("Received alert:", message);
-
-      const anomaly = {
-        id: Date.now(),
-        message: message,
-        timestamp: new Date().toISOString(),
-        severity: "high",
-      };
-      recentAnomalies.push(anomaly);
-
-      // Keep only last 100 anomalies
-      if (recentAnomalies.length > 100) {
-        recentAnomalies.shift();
-      }
-
-      // Broadcast to all WebSocket clients
-      const payload = JSON.stringify({ message, ts: new Date().toISOString() });
-      console.log(
-        `Broadcasting to ${wss.clients.size} WebSocket clients:`,
-        payload
-      );
-      wss.clients.forEach((client) => {
-        try {
-          client.send(payload);
-        } catch (error) {
-          console.error("Failed to send WebSocket message:", error);
-        }
-      });
-    });
-
-    console.log("Successfully subscribed to alerts channel");
-  } catch (error) {
-    console.error("Failed to initialize Redis:", error);
+function markAlertReaderUnavailable() {
+  lastAlertRead = -Infinity;
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) client.close(1013);
   }
 }
 
-// Initialize Redis connections
-initializeRedis().catch((error) => {
-  console.error("Failed to initialize Redis:", error);
+setInterval(() => {
+  if (lastAlertRead !== -Infinity && !alertReaderHealthy()) markAlertReaderUnavailable();
+}, readBlockMs).unref();
+
+function normalizeAlert({ id, message: fields }) {
+  const timestamp = new Date(Number(id.split("-")[0]));
+  const { message, severity, kind, source, service, fingerprint_id } = fields;
+  if (!message || !severity || Number.isNaN(timestamp.getTime())) return null;
+  return {
+    id,
+    message,
+    timestamp: timestamp.toISOString(),
+    severity,
+    ...((kind === "rule" || kind === "model") ? { kind } : {}),
+    ...(source ? { source } : {}),
+    ...(service?.trim() && /^[^\p{C}\p{Zl}\p{Zp}]{1,128}$/u.test(service) ? { service } : {}),
+    ...(validStreamId(fingerprint_id) ? { fingerprint_id } : {}),
+  };
+}
+
+async function readAlerts(after = "-") {
+  // The inclusive range also accepts the highest possible stream ID.
+  const entries = await redisClient.xRevRange(alertStream, "+", after, { COUNT: alertLimit + 1 });
+  return entries
+    .filter(({ id }) => id !== after)
+    .slice(0, alertLimit)
+    .map(normalizeAlert)
+    .filter(Boolean);
+}
+
+async function followAlerts() {
+  await alertReader.connect();
+  let cursor = "0-0";
+  let failed = false;
+  while (true) {
+    try {
+      const streams = await alertReader.xRead(
+        { key: alertStream, id: cursor },
+        { BLOCK: readBlockMs, COUNT: alertLimit }
+      );
+      for (const entry of streams?.[0].messages ?? []) {
+        const alert = normalizeAlert(entry);
+        if (alert) {
+          const payload = JSON.stringify({ ...alert, ts: alert.timestamp });
+          for (const client of wss.clients) {
+            if (client.readyState !== WebSocket.OPEN) continue;
+            client.send(payload, (error) => {
+              if (error) console.error("Failed to send alert", alert.id);
+            });
+          }
+        }
+        cursor = entry.id;
+      }
+      lastAlertRead = performance.now();
+      failed = false;
+    } catch {
+      markAlertReaderUnavailable();
+      if (!failed) console.error("Redis alert stream read failed");
+      failed = true;
+      await delay(250);
+    }
+  }
+}
+
+Promise.all([redisClient.connect(), followAlerts()]).catch(() => {
+  console.error("Failed to initialize Redis");
   process.exit(1);
 });
 
 app.get("/health", async (_req, res) => {
   try {
-    await redisClient.ping();
+    if (!redisClient.isReady || !alertReaderHealthy()) {
+      throw new Error("Redis read client or alert reader unavailable");
+    }
+    const alerts = await readAlerts();
+    if (!alertReaderHealthy()) throw new Error("Alert reader unavailable");
     res.json({
       status: "healthy",
       redis: "connected",
+      alert_subscription: "subscribed",
       uptime: process.uptime(),
       timestamp: new Date().toISOString(),
-      anomalies_count: recentAnomalies.length,
+      anomalies_count: alerts.length,
     });
-  } catch (error) {
+  } catch {
     res.status(503).json({
       status: "unhealthy",
-      redis: "disconnected",
-      error: error.message,
+      redis: redisClient.isReady ? "connected" : "disconnected",
+      alert_subscription: alertReaderHealthy() ? "subscribed" : "unavailable",
+      error: "Redis read client or alert reader unavailable",
       timestamp: new Date().toISOString(),
     });
   }
@@ -135,139 +182,87 @@ app.get("/", (_req, res) => {
       redisData: "/redis-data",
       fingerprints: "/api/fingerprints",
       anomalies: "/api/anomalies",
-      websocket: "ws://localhost:8080",
+      websocket: "/ws",
     },
     description: "Backend service for AI Anomaly Detector Dashboard",
   });
 });
 
-// Endpoint to fetch RedisBloom data structures
-app.get("/redis-data", async (req, res) => {
+const endpoints = [
+  "GET:/api/data", "GET:/api/error", "GET:/api/users", "POST:/api/users",
+  "GET:/api/orders", "GET:/api/admin", "GET:/api/gateway",
+];
+const statusCodes = [
+  "200", "201", "400", "401", "403", "404", "409", "429", "500", "502", "503", "599",
+];
+
+async function sketchCounts(key, values) {
+  const counts = await redisClient.sendCommand(["CMS.QUERY", key, ...values]);
+  const entries = values.map((value, index) => [value, counts[index]]);
+  return Object.fromEntries(entries.filter(([, count]) => count > 0));
+}
+
+async function readDetectorStatus() {
+  const unavailable = { state: "unavailable" };
   try {
-    // Get endpoint frequency data from Count-Min Sketch
-    const endpointFrequency = {};
-    try {
-      // Query for the actual endpoints being tracked
-      const endpoints = [
-        "GET:/api/data",
-        "GET:/api/error",
-        "GET:/api/users",
-        "POST:/api/users",
-        "GET:/api/orders",
-        "GET:/api/admin",
-        "GET:/api/gateway",
-      ];
-      for (const endpoint of endpoints) {
-        try {
-          const count = await redisClient.sendCommand([
-            "CMS.QUERY",
-            "endpoint-frequency",
-            endpoint,
-          ]);
-          if (count > 0) {
-            endpointFrequency[endpoint] = count;
-          }
-        } catch (e) {
-          // Endpoint might not exist yet
-        }
-      }
-    } catch (e) {
-      console.log("CMS endpoint-frequency not available yet");
+    const status = JSON.parse(await redisClient.get(detectorKey));
+    if (!status) return unavailable;
+    const { cleanWindows, targetWindows, lastWindow } = status;
+    if (!Number.isInteger(targetWindows) || targetWindows < 4 || targetWindows > 600
+        || !Number.isInteger(cleanWindows) || cleanWindows < 0 || cleanWindows > targetWindows) {
+      return unavailable;
     }
+    if (lastWindow === null) return { state: "idle", cleanWindows, targetWindows, lastWindow };
+    const { startMs, endMs } = lastWindow ?? {};
+    const now = Date.now();
+    if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs)
+        || startMs < 0 || endMs <= startMs || endMs > now) return unavailable;
+    const stale = now - endMs > Math.max(30_000, 3 * (endMs - startMs));
+    const state = stale ? "stale" : cleanWindows < targetWindows ? "warming_up" : "active";
+    return { state, cleanWindows, targetWindows, lastWindow: { startMs, endMs } };
+  } catch {
+    return unavailable;
+  }
+}
 
-    // Get status codes data from Count-Min Sketch
-    const statusCodes = {};
+app.get("/redis-data", async (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  const detector = readDetectorStatus();
+  try {
+    const [endpointFrequency, statuses, fingerprints] = await Promise.all([
+      sketchCounts("endpoint-frequency", endpoints),
+      sketchCounts("status-codes", statusCodes),
+      redisClient.xRevRange(fingerprintStream, "+", "-", { COUNT: 10 }),
+    ]);
+    let serviceCalls = null;
     try {
-      const codes = [
-        "200",
-        "201",
-        "400",
-        "401",
-        "403",
-        "404",
-        "409",
-        "429",
-        "500",
-        "502",
-        "503",
-      ];
-      for (const code of codes) {
-        try {
-          const count = await redisClient.sendCommand([
-            "CMS.QUERY",
-            "status-codes",
-            code,
-          ]);
-          if (count > 0) {
-            statusCodes[code] = count;
-          }
-        } catch (e) {
-          // Status code might not exist yet
-        }
-      }
-    } catch (e) {
-      console.log("CMS status-codes not available yet");
+      const demoCall = "service-a:service-b";
+      const exists = await redisClient.sendCommand(["CF.EXISTS", "service-calls", demoCall]);
+      serviceCalls = exists ? [demoCall] : [];
+    } catch {
+      console.warn("Redis service topology unavailable");
     }
-
-    // Get service calls from Cuckoo Filter (simplified - Cuckoo Filter doesn't support listing all items)
-    const serviceCalls = [];
-    try {
-      // We can only check if specific items exist, not list all
-      const testCalls = ["service-a:service-b", "service-b:service-c"];
-      for (const call of testCalls) {
-        try {
-          const exists = await redisClient.sendCommand([
-            "CF.EXISTS",
-            "service-calls",
-            call,
-          ]);
-          if (exists) {
-            serviceCalls.push(call);
-          }
-        } catch (e) {
-          // Service call might not exist yet
-        }
-      }
-    } catch (e) {
-      console.log("CF service-calls not available yet");
-    }
-
-    // Get system fingerprints from Redis Stream
-    const systemFingerprints = [];
-    try {
-      const streamData = await redisClient.xRange(
-        "system-fingerprints",
-        "-",
-        "+",
-        { COUNT: 10 }
-      );
-      systemFingerprints.push(
-        ...streamData.map((item) => {
-          // Extract timestamp from Redis stream ID (format: timestamp-sequence)
-          const rawTimestamp = parseInt(item.id.split("-")[0]);
-          const readableTimestamp = new Date(rawTimestamp).toISOString();
-
-          return {
-            timestamp: readableTimestamp,
-            timestampRaw: rawTimestamp,
-            streamId: item.id,
-            data: item.message.data,
-          };
-        })
-      );
-    } catch (e) {
-      console.log("Stream system-fingerprints not available yet");
-    }
-
+    const sourceHealth = fingerprintStream === "prometheus-system-fingerprints"
+      ? (await redisClient.get("prometheus-source-health")) ?? "unavailable"
+      : undefined;
     res.json({
       endpointFrequency,
-      statusCodes,
+      statusCodes: statuses,
       serviceCalls,
-      systemFingerprints,
+      sourceHealth,
+      detector: await detector,
+      systemFingerprints: fingerprints.map((item) => {
+        const timestampRaw = Number(item.id.split("-")[0]);
+        return {
+          timestamp: new Date(timestampRaw).toISOString(),
+          timestampRaw,
+          streamId: item.id,
+          data: item.message.data,
+        };
+      }),
     });
-  } catch (error) {
-    console.error("Error fetching Redis data:", error);
-    res.status(500).json({ error: "Failed to fetch Redis data" });
+  } catch {
+    res.status(503).json({ error: "Redis metrics are unavailable", detector: await detector });
   }
 });
 
@@ -275,24 +270,29 @@ app.get("/redis-data", async (req, res) => {
 app.get("/api/fingerprints", async (req, res) => {
   try {
     const systemFingerprints = [];
-    const streamData = await redisClient.xRange(
-      "system-fingerprints",
-      "-",
+    const streamData = await redisClient.xRevRange(
+      fingerprintStream,
       "+",
+      "-",
       { COUNT: 100 }
     );
     systemFingerprints.push(
-      ...streamData.map((item) => {
+      ...streamData.flatMap((item) => {
         // Extract timestamp from Redis stream ID (format: timestamp-sequence)
         const rawTimestamp = parseInt(item.id.split("-")[0]);
         const readableTimestamp = new Date(rawTimestamp).toISOString();
 
-        return {
-          timestamp: readableTimestamp,
-          timestampRaw: rawTimestamp,
-          streamId: item.id,
-          fingerprint: JSON.parse(item.message.data),
-        };
+        try {
+          return [{
+            timestamp: readableTimestamp,
+            timestampRaw: rawTimestamp,
+            streamId: item.id,
+            fingerprint: JSON.parse(item.message.data),
+          }];
+        } catch {
+          console.warn("Ignored malformed fingerprint", item.id);
+          return [];
+        }
       })
     );
     res.json(systemFingerprints);
@@ -304,10 +304,21 @@ app.get("/api/fingerprints", async (req, res) => {
 
 // API endpoint for anomalies (expected by frontend)
 app.get("/api/anomalies", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const { after } = req.query;
+  if (after !== undefined && !validStreamId(after)) {
+    return res.status(400).json({ error: "Invalid alert cursor" });
+  }
   try {
-    res.json(recentAnomalies);
-  } catch (error) {
-    console.error("Error fetching anomalies:", error);
-    res.status(500).json({ error: "Failed to fetch anomalies" });
+    res.json(await readAlerts(after));
+  } catch {
+    console.error("Error fetching anomalies");
+    res.status(503).json({ error: "Alert history is unavailable" });
   }
 });
+
+function validStreamId(id) {
+  return typeof id === "string"
+    && /^(0|[1-9][0-9]{0,19})-(0|[1-9][0-9]{0,19})$/.test(id)
+    && id.split("-").every((part) => BigInt(part) <= 18446744073709551615n);
+}

@@ -4,17 +4,14 @@
  */
 
 const { spawn } = require("child_process");
-const fs = require("fs");
-const path = require("path");
 
-function runCommand(command, args = [], options = {}) {
+function runCommand(command, args = []) {
   return new Promise((resolve, reject) => {
     console.log(`Running: ${command} ${args.join(" ")}`);
 
     const child = spawn(command, args, {
       stdio: "inherit",
-      shell: true,
-      ...options,
+      shell: process.platform === "win32" && command === "npm",
     });
 
     child.on("close", (code) => {
@@ -34,7 +31,7 @@ function runCommand(command, args = [], options = {}) {
 async function installDependencies() {
   console.log("📦 Installing dependencies...");
   try {
-    await runCommand("npm", ["install"]);
+    await runCommand("npm", ["ci"]);
     console.log("✅ Dependencies installed successfully");
   } catch (error) {
     console.error("❌ Failed to install dependencies:", error.message);
@@ -45,10 +42,10 @@ async function installDependencies() {
 async function runUnitTests() {
   console.log("🧪 Running unit tests...");
   try {
-    await runCommand("npm", [
-      "test",
-      "--",
-      "--testNamePattern=^(?!.*Integration)",
+    await runCommand(process.execPath, [
+      require.resolve("jest/bin/jest"),
+      "--testNamePattern",
+      "^(?!.*Integration Tests)",
     ]);
     console.log("✅ Unit tests completed");
   } catch (error) {
@@ -60,7 +57,11 @@ async function runUnitTests() {
 async function runIntegrationTests() {
   console.log("🔗 Running integration tests...");
   try {
-    await runCommand("npm", ["test", "--", "--testNamePattern=Integration"]);
+    await runCommand(process.execPath, [
+      require.resolve("jest/bin/jest"),
+      "--testNamePattern",
+      "Integration Tests",
+    ]);
     console.log("✅ Integration tests completed");
   } catch (error) {
     console.error("❌ Integration tests failed:", error.message);
@@ -71,7 +72,7 @@ async function runIntegrationTests() {
 async function runAllTests() {
   console.log("🚀 Running all tests...");
   try {
-    await runCommand("npm", ["test"]);
+    await runCommand(process.execPath, [require.resolve("jest/bin/jest")]);
     console.log("✅ All tests completed");
   } catch (error) {
     console.error("❌ Tests failed:", error.message);
@@ -82,7 +83,12 @@ async function runAllTests() {
 async function runCoverage() {
   console.log("📊 Running tests with coverage...");
   try {
-    await runCommand("npm", ["test", "--", "--coverage"]);
+    await runCommand(process.execPath, [
+      require.resolve("jest/bin/jest"),
+      "--coverage",
+      "--testNamePattern",
+      "^(?!.*Integration Tests)",
+    ]);
     console.log("📈 Coverage report generated");
   } catch (error) {
     console.error("❌ Coverage tests failed:", error.message);
@@ -110,17 +116,6 @@ async function testExampleUsage() {
     // Test basic initialization
     const client = new AnomalyClient("http://localhost:4000", "test-key");
     console.log("✅ SDK imports and initializes correctly");
-
-    // Test health check if service is running
-    try {
-      const health = await client.healthCheck();
-      console.log("✅ Health check successful:", health);
-    } catch (error) {
-      console.log(
-        "⚠️  Health check failed (service may not be running):",
-        error.message
-      );
-    }
 
     // Test middleware creation
     const middleware = client.expressMiddleware("test-service");
@@ -150,12 +145,12 @@ Usage: node run_tests.js [options]
 
 Options:
   --install      Install dependencies
-  --unit         Run unit tests only
-  --integration  Run integration tests only (requires running data collector)
-  --coverage     Run tests with coverage report
+  --unit         Run unit tests only (default)
+  --integration  Run integration tests only (requires ANOMALY_COLLECTOR_URL for an enhanced collector)
+  --coverage     Run unit tests with coverage report
   --lint         Run linter
   --example      Test example usage
-  --all          Run all tests (default)
+  --all          Run unit and integration tests
   --help         Show this help message
 
 Examples:
@@ -192,9 +187,11 @@ async function main() {
   } else if (args.includes("--coverage")) {
     await runCoverage();
   } else if (args.includes("--example")) {
-    await testExampleUsage();
-  } else if (args.includes("--all") || args.length === 0) {
+    if (!(await testExampleUsage())) process.exitCode = 1;
+  } else if (args.includes("--all")) {
     await runAllTests();
+  } else if (args.length === 0 || args.includes("--install")) {
+    await runUnitTests();
   }
 }
 

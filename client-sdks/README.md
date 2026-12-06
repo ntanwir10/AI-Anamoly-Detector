@@ -1,179 +1,86 @@
 # AI Anomaly Detector Client SDKs
 
-This directory contains production-ready client SDKs for integrating with the AI Anomaly Detector service.
+The Python SDK is in `python/anomaly_client.py`. It provides a synchronous HTTP client, request tracking, timers, and a decorator. The JavaScript SDK is in `javascript/anomaly-client.js`. It provides a Promise-based HTTP client and Express and Koa middleware.
 
-## 📦 Available SDKs
+Use the [integration guide](../INTEGRATION_GUIDE.md) to choose an origin and the [API reference](../docs/API.md#enhanced-collector) for record fields, response codes, and retention. The default demo relay has no SDK ingestion routes.
 
-### 🐍 Python SDK
+JavaScript middleware records one metric at response completion and allows up to 32 outstanding sends per client. Python middleware uses one background sender per middleware instance with up to 32 waiting records. Both drop new telemetry when their buffer is full. Pending telemetry can be lost during shutdown. Direct sends preserve their existing synchronous or explicitly awaited semantics.
 
-- **Location**: `python/anomaly_client.py`
-- **Features**: Full async support, middleware, context managers, decorators
-- **Frameworks**: Django, Flask, FastAPI compatible
-- **Requirements**: Python 3.7+
+The JavaScript client defaults to three total attempts for eligible transport failures and HTTP 408, 429, 500, 502, 503, and 504. It sends the same generated idempotency key on each retry of a logical POST. The collector retains keyed responses for 24 hours. An identical retry returns the original response and a changed request using the key returns HTTP 409. Python has no automatic retry or idempotency policy. Clients can supply their own `Idempotency-Key` with direct HTTP requests.
 
-### 🟨 JavaScript/Node.js SDK  
+Use route templates and numeric measurements. Express middleware converts the completed response’s `Content-Length` to a numeric `payload_size` in bytes, using zero if the header is missing or unusable. When using the generic Koa middleware, account for its use of `ctx.path` when paths can contain identifiers.
 
-- **Location**: `javascript/anomaly-client.js`
-- **Features**: Promise-based, retry logic, middleware for Express/Koa
-- **Frameworks**: Express.js, Koa.js, Fastify compatible
-- **Requirements**: Node.js 12.0+
+The ingestion API accepts application metrics, business metrics, and logs individually or in batches of 1 to 100 records. The total JSON body is limited to 256 KiB. The collector validates every record before a batch write and returns HTTP 400 for an invalid batch. It stores numeric measurements, normalized labels, and bounded metadata for log severity and rule results. Raw log bodies, log context, business metadata, and endpoint query strings are discarded.
 
-## 🧪 Comprehensive Testing
+## Unit tests
 
-Both SDKs include extensive test suites covering:
-
-### ✅ **Test Coverage**
-
-- **Unit Tests**: All methods, error handling, edge cases
-- **Integration Tests**: Real API calls to running data collector
-- **Middleware Tests**: Express.js, Koa.js, Django integration
-- **Error Handling**: Network failures, timeouts, retries
-- **Mock Testing**: Complete API mocking for CI/CD
-
-### 🚀 **Quick Test Run**
-
-#### Python SDK Testing
+Use Python 3.13 and Node 20 for the CI test environments. Unit tests use mocked HTTP and run by default.
 
 ```bash
-cd python/
-
-# Install dependencies and run all tests
-python run_tests.py --install --all
-
-# Run specific test types
-python run_tests.py --unit           # Unit tests only
-python run_tests.py --integration    # Integration tests (requires running service)
-python run_tests.py --coverage       # Generate coverage report
-python run_tests.py --example        # Test basic functionality
+cd client-sdks/python
+python -m pip install -r test_requirements.txt
+python run_tests.py --unit
 ```
-
-#### JavaScript SDK Testing
 
 ```bash
-cd javascript/
-
-# Install dependencies and run all tests
-node run_tests.js --install --all
-
-# Run specific test types
-node run_tests.js --unit           # Unit tests only
-node run_tests.js --integration    # Integration tests
-node run_tests.js --coverage       # Generate coverage report
-node run_tests.js --lint          # Run linter
-node run_tests.js --example       # Test basic functionality
+cd client-sdks/javascript
+npm ci
+node run_tests.js --unit
 ```
 
-## 📊 Test Results Summary
+Both runners accept `--coverage` to measure unit coverage locally.
 
-### **Python SDK Test Suite**
+## Express and Flask examples
 
-- **47 test cases** covering all functionality
-- **Unit Tests**: Client initialization, API calls, error handling
-- **Middleware Tests**: Automatic request tracking, error resilience
-- **Integration Tests**: Real service connectivity (requires running data collector)
-- **Coverage**: 95%+ code coverage with comprehensive edge case testing
-
-### **JavaScript SDK Test Suite**
-
-- **38 test cases** covering all functionality  
-- **Unit Tests**: Client methods, middleware creation, error scenarios
-- **Framework Tests**: Express.js and Koa.js middleware integration
-- **Integration Tests**: Live service testing with timeout handling
-- **Coverage**: 95%+ code coverage with mock HTTP testing
-
-## 🔗 Integration Testing with Data Collector
-
-Both test suites include integration tests that connect to the actual data collector service:
-
-### **Prerequisites for Integration Testing**
+From a clean checkout, use Node 20 and Python 3.13. Run these commands from the repository root.
 
 ```bash
-# Start the data collector service
-cd ../../
-docker compose up data-collector redis-stack
-
-# Wait for services to be ready
-curl http://localhost:4000/health
+npm ci --omit=dev --prefix client-sdks/javascript
+npm ci --prefix client-sdks/integration_examples
+python3.13 -m venv client-sdks/integration_examples/.venv
+client-sdks/integration_examples/.venv/bin/python -m pip install -r client-sdks/integration_examples/requirements.txt
 ```
 
-### **Integration Test Coverage**
-
-- **Health Check**: Verify service connectivity
-- **Metric Sending**: Test all metric types (application, business, logs)
-- **Batch Processing**: High-volume data sending
-- **Error Scenarios**: Network timeouts, service unavailability
-- **Configuration**: Service configuration retrieval
-
-## 📈 Performance Testing
-
-Both SDKs are tested for:
-- **Throughput**: 1000+ requests/second capability
-- **Latency**: Sub-100ms response times for local testing
-- **Reliability**: Automatic retry logic with exponential backoff
-- **Memory Usage**: Efficient memory management for long-running processes
-
-## 🛡️ Security Testing
-
-Security features tested include:
-- **API Key Authentication**: Bearer token validation
-- **Input Validation**: Malformed data handling
-- **Error Disclosure**: No sensitive information in error messages
-- **Timeout Handling**: Prevention of hanging connections
-
-## 🏷️ Test Categories
-
-Tests are organized by category:
-
-### **Unit Tests** (`not integration`)
-
-- No external dependencies
-- Fast execution (< 1 second)
-- Comprehensive method coverage
-- Mock all HTTP calls
-
-### **Integration Tests** (`integration`)
-
-- Require running data collector
-- Test real network communication
-- Verify end-to-end functionality
-- Longer execution time (5-10 seconds)
-
-## 📋 Test Execution Examples
-
-### **Continuous Integration (CI/CD)**
+When the enhanced collector is running, start the apps in separate terminals. In each terminal, export `ANOMALY_API_KEY` with the collector's bearer token if authentication is enabled. The apps also accept the older `ANOMALY_DETECTOR_URL` variable. Without a collector URL, request telemetry is disabled.
 
 ```bash
-# Python CI pipeline
-python/run_tests.py --install --unit --coverage
-
-# JavaScript CI pipeline  
-javascript/run_tests.js --install --unit --coverage --lint
+ANOMALY_COLLECTOR_URL=http://127.0.0.1:5001 node client-sdks/integration_examples/javascript_express_example.js
 ```
-
-### **Local Development**
 
 ```bash
-# Full local testing (Python)
-python/run_tests.py --install --all
-
-# Full local testing (JavaScript)
-javascript/run_tests.js --install --all
+ANOMALY_COLLECTOR_URL=http://127.0.0.1:5001 client-sdks/integration_examples/.venv/bin/python client-sdks/integration_examples/python_flask_example.py
 ```
 
-### **Quick Verification**
+Both servers bind to loopback. Set `PORT` to override the Express default of `3500` or the Flask default of `5000`. Each app serves `/health` and `/api/timed-operation`. Health reflects the app's status and whether telemetry is configured. Add `?outcome=slow` to simulate 250 ms of app work or `?outcome=fail` to return a synthetic HTTP 500.
 
 ```bash
-# Test basic functionality only
-python/run_tests.py --example
-javascript/run_tests.js --example
+curl -i 'http://127.0.0.1:3500/api/timed-operation?outcome=slow'
+curl -i 'http://127.0.0.1:5000/api/timed-operation?outcome=fail'
 ```
 
-## 🎯 Test Quality Metrics
+To see connection failures locally, leave the configured collector stopped and repeat the requests. The apps still return HTTP 200 and 500 respectively, and the SDK logs the failed sends.
 
-Both SDKs achieve:
-- **95%+ Code Coverage**: Comprehensive line and branch coverage
-- **Zero Critical Issues**: All security and reliability tests pass
-- **Framework Compatibility**: Verified with major web frameworks
-- **Production Ready**: Tested against real workloads and error scenarios
+Telemetry includes route templates, elapsed time and response status. These examples omit caller IDs, raw paths, query strings, bodies and request headers. Use stable route labels and keep identifying data out of direct metric and log payloads too. The SDK sends example metrics in the background with a five-second collector timeout. A failed send leaves the app response intact. Direct SDK methods for logs, business metrics, batch writes and collector health are available for separately scheduled work.
 
-The SDKs are now **thoroughly tested** and ready for production use! 🚀
+Run the framework integration check after installing both examples.
+
+```bash
+client-sdks/integration_examples/.venv/bin/python client-sdks/integration_examples/check_examples.py
+```
+
+The check starts real Express and Flask servers and a synthetic collector on ephemeral loopback ports. It holds a collector response open, verifies app responses and payloads, checks one metric per tracked request, then shuts down the collector and checks that each app still serves traffic. It needs neither Docker nor real credentials.
+
+## Opt-in integration tests
+
+From the repository root, start the opt-in enhanced collector. Set `ANOMALY_API_KEY` before starting it if you want to require a bearer token.
+
+```bash
+docker compose --profile sdk up -d --build sdk-collector
+export ANOMALY_COLLECTOR_URL=http://127.0.0.1:5001
+```
+
+Use the same `ANOMALY_API_KEY` for both tests if you configured one. The profile binds to loopback and shares the local Compose Redis instance. Use synthetic test data. The default collector on port 4000 serves demo forwarding.
+
+Run `python run_tests.py --integration` from `client-sdks/python` and `node run_tests.js --integration` from `client-sdks/javascript`. Each suite checks collector health and writes a synthetic application metric. The runners also accept `--all` to include unit and integration tests in one run. A missing target, unhealthy collector, failed write, or unexpected status fails the selected integration suite.
+
+For an isolated HTTPS check, point `ANOMALY_COLLECTOR_URL` at the ingress, use a certificate trusted by both runtimes, and set `ANOMALY_API_KEY` to the SDK bearer token. The dashboard username and password are separate. See the [deployment guide](../deployments/README.md).
