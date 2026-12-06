@@ -58,3 +58,23 @@ docker compose -f deployments/docker-compose.production.yml exec -T redis-stack 
 After `rdb_bgsave_in_progress` returns to `0` and `rdb_last_bgsave_status` is `ok`, copy `redis-stack:/data/dump.rdb` to protected storage with `docker compose cp`.
 
 Restore into a separate Redis instance at the same version using an empty data directory and an RDB filename configured for that instance. Start the isolated restore without an existing append-only file. Confirm expected alert IDs, sketches, and detector state before using the restored data. Test your recovery point and time objectives on representative data. The local smoke test verified snapshot loading and recovery of a known alert ID.
+
+## Disposable qualification
+
+The drill uses port 18443, a Compose project named `anomaly-plan-qa`, and generated credentials. It starts a real Prometheus server with a synthetic exporter, collects labelled clean and incident windows, applies an ingest workload, and promotes a local Redis replica. Start with a fresh project for each full run.
+
+```bash
+qa_stage=$(python3 deployments/qualification/prepare.py)
+(
+  cd "$qa_stage" && docker compose -p anomaly-plan-qa --env-file fixture.env \
+    -f deployments/docker-compose.production.yml -f deployments/docker-compose.prometheus.yml \
+    -f deployments/qualification/compose.yml up -d --build --wait --wait-timeout 120
+)
+node deployments/qualification/check.mjs "$qa_stage"
+```
+
+The drill stops the primary before promotion, verifies that unavailable history returns 503, then checks that ingest and the pre-replicated alert recover through the replica within 60 seconds. It verifies that all 300 writes at an offered 20 per second are stored, and records latency without imposing a production SLO. Keep the original primary stopped while the promoted Redis accepts writes. This overlay is for a one-host recovery drill. Cross-host replication, fencing, and automatic failover require a separate topology.
+
+To rehearse an application rollback, record the last verified image IDs before upgrading. Point a disposable Compose override at the previous app images and bring those services up with `--no-build`. Keep the verified Redis endpoint and check HTTPS readiness and a known retained alert. Reapply the candidate images and check again. Restore data to a separate instance if a schema change makes the old application incompatible.
+
+Stop the qualification stack with the same project and Compose files after the drill. Keep the operator, DNS name, certificate renewal plan, capacity target, and recovery objectives with the rollout record for any later deployment.

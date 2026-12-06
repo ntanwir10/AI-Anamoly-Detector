@@ -170,7 +170,7 @@ test("Redis alert delivery replays retained history and recovers readiness", { t
 
   await publisher.sendCommand(["ACL", "SETUSER", "default", "-xrevrange"]);
   assert.equal(await healthStatus(), 503);
-  assert.equal((await request("/api/anomalies")).status, 500);
+  assert.equal((await request("/api/anomalies")).status, 503);
   await publisher.sendCommand(["ACL", "SETUSER", "default", "+xrevrange"]);
   assert.equal(await healthStatus(), 200);
 

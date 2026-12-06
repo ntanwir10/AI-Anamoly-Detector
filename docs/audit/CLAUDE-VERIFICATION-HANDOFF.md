@@ -1,5 +1,19 @@
 # Claude verification handoff
 
+## December 6 qualification checkpoint
+
+| Gate | Evidence |
+| --- | --- |
+| Hosted CI | All eight jobs passed for candidate `acf58636d8a601cd19edde297768fd6ca3fb9210`, including the live Compose smoke and SDK examples. Follow-up commits must have their own green run. [First hosted run](https://github.com/ntanwir10/AI-Anamoly-Detector/actions/runs/47609291300) |
+| Authenticated Prometheus | A real Prometheus scraped the synthetic exporter, and the pilot queried the selected job through an HTTPS gateway requiring a bearer token and local CA trust. The detector reported idle and active states. Stopping and restarting Prometheus exposed its outage and recovered without creating false windows. Idle inputs later became stale. |
+| Detector measurements | Seven labelled incident windows alerted and seven labelled clean windows stayed quiet. Precision and recall on this fixture were both 100%. p95 from window end to retained alert was 5 ms. The fixture is small and its incident crosses the 50% failure rule. |
+| HTTPS ingest workload | All 300 writes persisted at an offered 20 requests/s. The run returned zero errors with p50 9 ms and p95 16 ms. This measures one bounded workload against the disposable ingress. |
+| Recovery | The first drill surfaced a generic 500 on missing Redis history. The BFF now returns 503. The repeated drill observed the 503, promoted the replica, recovered the original alert ID, and resumed HTTPS writes in 17.653 seconds. The earlier checkpoint separately verifies an isolated snapshot restore. |
+| Browser and rollback | In an isolated Chrome profile at 390 px, stopped the BFF, wrote an alert during the outage, and observed the same-origin WebSocket reconnect and `after` cursor replay. Its row appeared once, included the affected service, and survived a reload after local dismissal. Keyboard controls selected 10, 25, 50, and 100. The previous verified app images and the candidate both served the same retained alert during a rollback rehearsal. |
+| SDK examples and provider tests | The Express and Flask examples passed from a clean copy with Node 20.20.2 and Python 3.13.18 while the collector held a request open and while it refused connections. The provider suite passed seven tests. |
+
+The qualification drivers and Compose files are in [deployments/qualification](../../deployments/qualification). `prepare.py` creates a temporary copy and fixture credentials. The browser and app rollback drills used synthetic data and the prior locally verified app images. The user selected disposable staging. External provider onboarding and a real rollout remain separate gates.
+
 ## December 6, 2026 checkpoint
 
 Verified the current working tree in OrbStack with the separate `anomaly-deploy-smoke` project and synthetic inputs. The original demo has its own Compose project and Redis volume. Repository HEAD remains `2dec141b2e5ca0368b4653809957fe0985e471d8`.

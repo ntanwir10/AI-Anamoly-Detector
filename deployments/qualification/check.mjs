@@ -188,13 +188,17 @@ async function verifyFailover() {
     auth: bearer, method: "POST", id: randomUUID(),
     payload: { service: "qualification", endpoint: "GET:/api/data", metrics: { status_code: 200, response_time: 15 } },
   })).status, 200);
-  console.log("Redis manual promotion", JSON.stringify({ verifiedAlertSurvived: true, resumeMs: Date.now() - started }));
+  const resumeMs = Date.now() - started;
+  assert.ok(resumeMs <= 60_000, "disposable Redis recovery exceeded 60 seconds");
+  console.log("Redis manual promotion", JSON.stringify({ verifiedAlertSurvived: true, resumeMs }));
 }
 
 try {
-  await verifyDetector();
-  await verifyProviderOutage();
-  await verifyLoad();
+  if (!process.argv.includes("--failover-only")) {
+    await verifyDetector();
+    await verifyProviderOutage();
+    await verifyLoad();
+  }
   await verifyFailover();
 } catch (error) {
   mode("idle");

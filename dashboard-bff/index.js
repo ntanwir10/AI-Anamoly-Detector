@@ -313,7 +313,7 @@ app.get("/api/anomalies", async (req, res) => {
     res.json(await readAlerts(after));
   } catch {
     console.error("Error fetching anomalies");
-    res.status(500).json({ error: "Failed to fetch anomalies" });
+    res.status(503).json({ error: "Alert history is unavailable" });
   }
 });
 

@@ -1,5 +1,14 @@
 # Claude implementation handoff
 
+## December 6 qualification checkpoint
+
+The candidate is on `codex/remediation-qualification`. The user selected disposable staging. The repository's default branch and real production infrastructure were outside the qualification. Continue from the latest hosted CI run for this candidate branch and the [newest verification checkpoint](CLAUDE-VERIFICATION-HANDOFF.md).
+
+- `tests/compose-smoke.mjs` and its Compose override run the real demo pipeline in hosted CI with isolated ports and clean storage. The workflow also runs the installable Express and Flask examples against an intentionally slow and unavailable loopback collector.
+- The BFF and dashboard expose detector `idle`, `warming_up`, `active`, `stale`, and `unavailable` status separately from transport health. Alerts carry `kind`, optional validated `service`, and for detector alerts, the associated `fingerprint_id`. A history request returns 503 when Redis is unavailable. Historic records retain their IDs and previous source values.
+- The Prometheus pilot accepts a job filter, mounted bearer token, and private CA for HTTPS. The disposable overlay runs a real Prometheus with synthetic counters. Version 1 detection still uses endpoint and status shares plus request rate. Latency is kept in ingestion pending a separately versioned model with measured source coverage and a labelled baseline.
+- The [deployment guide](../../deployments/README.md) describes a reproducible qualification setup, scoped manual Redis promotion, and rollback. This is the supported single-host path. Distributed failover, Kubernetes, external DNS and production recovery and capacity commitments are separate from the disposable target.
+
 ## December 6, 2026 checkpoint
 
 The candidate remains a local worktree based on `2dec141b2e5ca0368b4653809957fe0985e471d8`. Include untracked files when moving the candidate. This checkpoint supersedes earlier notes about unsupported SDK batches, absent Prometheus wiring, and invalid production Compose.
