@@ -2,9 +2,13 @@
 
 The Python SDK is in `python/anomaly_client.py`. It provides a synchronous HTTP client, request tracking, timers, and a decorator. The JavaScript SDK is in `javascript/anomaly-client.js`. It provides a Promise-based HTTP client and Express and Koa middleware.
 
+Use the [integration guide](../INTEGRATION_GUIDE.md) to choose an origin and the [API reference](../docs/API.md#enhanced-collector) for record fields, response codes, and retention. The default demo relay has no SDK ingestion routes.
+
 JavaScript middleware records one metric at response completion and allows up to 32 outstanding sends per client. Python middleware uses one background sender per middleware instance with up to 32 waiting records. Both drop new telemetry when their buffer is full. Pending telemetry can be lost during shutdown. Direct sends preserve their existing synchronous or explicitly awaited semantics.
 
-The JavaScript client retries transport and transient HTTP failures and sends the same idempotency key on each retry of a logical POST. The collector retains keyed responses for 24 hours. An identical retry returns the original response and a changed request using the key returns HTTP 409. Clients can supply their own `Idempotency-Key` with direct HTTP requests.
+The JavaScript client defaults to three total attempts for eligible transport failures and HTTP 408, 429, 500, 502, 503, and 504. It sends the same generated idempotency key on each retry of a logical POST. The collector retains keyed responses for 24 hours. An identical retry returns the original response and a changed request using the key returns HTTP 409. Python has no automatic retry or idempotency policy. Clients can supply their own `Idempotency-Key` with direct HTTP requests.
+
+Use route templates and numeric measurements. Express middleware converts the completed response’s `Content-Length` to a numeric `payload_size` in bytes, using zero if the header is missing or unusable. When using the generic Koa middleware, account for its use of `ctx.path` when paths can contain identifiers.
 
 The ingestion API accepts application metrics, business metrics, and logs individually or in batches of 1 to 100 records. The total JSON body is limited to 256 KiB. The collector validates every record before a batch write and returns HTTP 400 for an invalid batch. It stores numeric measurements, normalized labels, and bounded metadata for log severity and rule results. Raw log bodies, log context, business metadata, and endpoint query strings are discarded.
 
@@ -78,3 +82,5 @@ export ANOMALY_COLLECTOR_URL=http://127.0.0.1:5001
 Use the same `ANOMALY_API_KEY` for both tests if you configured one. The profile binds to loopback and shares the local Compose Redis instance. Use synthetic test data. The default collector on port 4000 serves demo forwarding.
 
 Run `python run_tests.py --integration` from `client-sdks/python` and `node run_tests.js --integration` from `client-sdks/javascript`. Each suite checks collector health and writes a synthetic application metric. The runners also accept `--all` to include unit and integration tests in one run. A missing target, unhealthy collector, failed write, or unexpected status fails the selected integration suite.
+
+For an isolated HTTPS check, point `ANOMALY_COLLECTOR_URL` at the ingress, use a certificate trusted by both runtimes, and set `ANOMALY_API_KEY` to the SDK bearer token. The dashboard username and password are separate. See the [deployment guide](../deployments/README.md).

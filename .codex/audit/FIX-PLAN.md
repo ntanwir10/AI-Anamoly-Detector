@@ -1,6 +1,44 @@
 # Remediation plan
 
-See [the audit](PROJECT-AUDIT.md) for evidence and stable issue IDs. Work is sequenced by dependencies and release risk. This is a proposal, not authorization to change code or infrastructure. Exit each wave with green, non-skipped checks on the exact candidate commit and record unresolved issues. Do not declare production readiness at the demo or pilot gate.
+The [baseline audit](PROJECT-AUDIT.md) records findings and issue IDs. The selected implementation target was a reliable local demo, an optional SDK collector, one Prometheus pilot, and a disposable single-host HTTPS qualification. The user selected disposable staging only. Use the [implementation handoff](CLAUDE-IMPLEMENTATION-HANDOFF.md) and [verification handoff](CLAUDE-VERIFICATION-HANDOFF.md) for the exact candidate, evidence, and constraints.
+
+## Status by wave
+
+| Wave | Current disposition |
+| --- | --- |
+| 0 Containment, checks, and docs | Loopback demo, configured relay, private Redis, sanitized logging, locked installs and explicit integration tests implemented. Hosted checks passed. Project guides and handoffs refreshed. |
+| 1 Demo pipeline | Seeded traffic, real sketch deltas, one schema and writer, isolated Gears profile, clean training and failure rule implemented. Live smoke passed in an isolated stack and hosted CI. |
+| 2 Dashboard | Stable IDs, newest-first merge, same-origin routing, reader readiness, replay, local dismissal, and detector states implemented. Unit, hosted replay and disposable HTTPS browser checks passed. |
+| 3 SDK and ingestion | Enhanced profile, shared validation, keyed writes, bounded middleware, and framework examples implemented. SDK opt-in and disposable HTTPS checks passed. Express string Content-Length is normalized and covered by unit and real-framework tests. Version 1 excludes latency scoring. |
+| 4 Prometheus pilot | Mock and authenticated real Prometheus fixture passed. Synthetic detection and window-to-alert latency measured. External provider schema and representative model quality remain open. |
+| 5 Deployment | Single-host config/build, authenticated ingress, load fixture, snapshot restore, manual replica promotion, and application rollback passed in disposable staging. Production rollout and distributed topology remain open. |
+
+## Remaining work
+
+1. Review and integrate the candidate through the repository’s normal branch process. Check the pull request and all eight hosted jobs on its exact head. Record findings from code review and qualification before integrating.
+2. For a real provider pilot, obtain the approved endpoint, scoped job, authentication, CA trust, allowed data, and operator. Verify metric labels and counter behavior under real resets, series churn, source failures, and representative traffic without carrying fixture credentials forward.
+3. Establish baseline quality with labelled representative traffic. Track false positives, missed incidents and the full collection-to-display path. Add latency only through a versioned fingerprint with measured latency coverage and a separate labelled baseline.
+4. For shared or production rollout, set approved DNS, certificate renewal, ingress access controls, credential rotation, audit/alert ownership, and monitoring. Measure realistic capacity, SLOs, retention and recovery point/time objectives. Rehearse restore and rollback on the target data shape.
+5. If a distributed deployment is needed, choose and verify a Redis topology, primary fencing and failover, checkpoint ownership, restore, network policies and representative failure modes. Kubernetes remains an experimental template.
+
+## External qualification plan
+
+Schedule external work after the target, data policy and owners are approved. Record the commit, sanitized source schema, fixture versus representative inputs, measured results, and a responsible owner on each gate.
+
+| Gate | Required inputs | Evidence |
+| --- | --- | --- |
+| Source contract | Approved Prometheus query URL, selected job, allowed labels, authentication, trust roots, and provider owner | Reconcile rate and status buckets with upstream counters. Capture observed idle, missing, reset, series-change and outage/recovery behavior through dashboard source state. |
+| Detection quality and latency | Approved labelled baseline and incidents, representative status, rates and routes, and agreed error and latency targets | Measure precision, recall, false alerts per interval and misses. Correlate source time, window end, retained alert ID and browser receipt. Report the rule-only and model-attributed outcomes separately. |
+| Capacity and storage | Expected keyed and unkeyed rates, concurrent clients, retention, and Redis memory/disk budget | Run an agreed sustained load covering the 24-hour idempotency window. Capture p50/p95/p99, write/429/503 rates, Redis used and peak memory, key count and AOF growth. Verify expiry and the recovery implications of any eviction policy. The per-IP limit and stream caps still allow millions of live idempotency keys at sustained rates. |
+| Delivery and recovery | Alert backlog, client concurrency, Redis backup/replica plan, and explicit recovery objectives | Check gap and duplicate behavior after reconnect and during Redis loss. Include slow clients and a quiet interval beyond the gateway's five-minute read timeout. Test duplicate keyed writes, changed-payload 409, replay after recovery, RDB/AOF restore, and rollback. |
+| Shared deployment | Designated DNS/TLS, access, monitoring, and incident owners | Verify credential rotation, separate access for dashboard and SDK, escalation routing, documented rollback, and successful probes in the approved environment. |
+| Distributed deployment, if selected | Approved Redis/Kubernetes topology and responsible platform operator | Demonstrate primary fencing, one detector writer per checkpoint, network boundaries, persistent storage, and recovery under representative partial failures. |
+
+Use the [deployment runbook](../../deployments/README.md#qualification-for-a-shared-deployment) for operator-facing checks. The disposable environment verifies fixture behavior and keeps external prerequisites visible.
+
+## Original wave acceptance criteria
+
+This table preserves the baseline plan's sequencing and intended exit conditions. The status table and handoffs above record the selected decisions and the narrower evidence actually collected.
 
 | Wave | Scope and order | Exit conditions |
 | --- | --- | --- |
@@ -10,14 +48,3 @@ See [the audit](PROJECT-AUDIT.md) for evidence and stable issue IDs. Work is seq
 | 3 — Close the SDK-to-ingest contract | **INT-1/2, SDK-1/2, SAFE-1, TEST-1.** Choose a supported enhanced-ingestion profile/entry point rather than silently swapping collectors. Formalize JSON schemas, route names, UTC, identity, retry/idempotency, validation-before-write and partial-batch semantics. Use shared single/batch processing for app/business/log types intended to be supported (or reject unsupported types explicitly). Enforce configured authentication, size/rate limits and retention; sanitize context and alert summaries. Make SDK instrumentation nonblocking and bounded for request paths (Express finish-once; Koa and Python no synchronous response-path dependency), and preserve error status. Make framework examples installable. Feed explicitly supported latency/status/endpoints into detection; distinguish rule alerts and ML alerts. | Both SDKs talk to the shipped enhanced profile. Contract checks cover all types/ports, missing/invalid auth, slow/down collector, idempotent retries, mixed invalid batches and exactly-once Express telemetry for a response. App + business/log fixtures reach the intended charts/alert source without raw identifying details. Metrics scrape accurately distinguishes monotonic counters from gauges. |
 | 4 — Real-provider pilot | **INT-3, PIPE-4, DOC-1.** Pick one priority source, ideally Prometheus with a mock server first. Validate and resolve config safely, fail on missing required values, standardize timestamp/units/labels and explicit series aggregation, and bridge real samples into the versioned detector path. Add bounded polling/backoff/resource use and source-health annotations. Surface distinct missing/invalid/empty versus collected. Hide unsupported provider entries; do not ship an expanded provider fleet without a tested design. Measure detector precision/recall and alert latency on labelled synthetic or specifically approved de-identified traffic; don't promise prediction. | Mock provider sample is ingested, queryable, eligible for model analysis and reaches the UI without demo contamination. Errors don't become successful empty observations. Optional real staging provider test requires separate approval and no copied credentials or payloads. |
 | 5 — Recover deployability and qualify production | **DEP-2/3, SAFE-1, DOC-1.** Decide whether to support one deployment target first. Replace incomplete templates with runnable build/config assets or label/archive them. Use pinned images, supported Redis topology, persistent storage, reproducible ingress, secrets, auth/TLS and private network policy. Route and probe BFF/ingest independently. Configure actual metrics/alert delivery only for channels being supported. Prove restore/replay, retention, capacity, observability, error budgets and operational ownership in a disposable environment before a staging pilot. | Config and build succeed from clean clone; isolated environment passes authenticated smoke tests, replica/failover/restart and backup/restore; check under load against explicit metrics. Publish supported modes, limitations, troubleshooting and rollback. Production approval stays separate. |
-
-## Decisions Claude should confirm before broad changes
-
-1. **Product scope:** default recommendation is a reliable local demo first, optional SDK ingestion second, one real provider third. Preserve the Redis Bloom/streams demonstration without needing RedisGears in the default path. Ask before removing a challenge requirement or promising a compatibility contract.
-2. **Data model:** choose an event/window schema and migration behavior before writing detector or BFF changes. Keep raw event limits, sample counts, sensor degradation, timestamps and provenance explicit. Use rule-based alerts for business/logs unless a separately validated ML feature is funded.
-3. **Alert semantics:** decide retention/acknowledgement and meaning of health versus an incident. Distinguish live transport, collector/detector readiness and alert state. Avoid global acknowledgement when the action is only local dismissal.
-4. **Deployment support:** prefer one internally validated target before publishing two. Do not invent credentials, connect production systems, migrate data, commit, push, or deploy as a side effect of this audit.
-
-## Implementation progress
-
-The local demo passed baseline, incident, restart, and replay checks and the hosted workflow now runs its live smoke test. The installable SDK examples passed with slow and unavailable collectors. The selected single-host deployment passed HTTPS replay, backup and restore, manual replica promotion, and application rollback in disposable staging. A real Prometheus served the synthetic workload used for detector and load measurements. External rollout and a distributed deployment target are separate gates. See the [implementation checkpoint](CLAUDE-IMPLEMENTATION-HANDOFF.md) and [verification results](CLAUDE-VERIFICATION-HANDOFF.md).
