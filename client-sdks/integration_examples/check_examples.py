@@ -109,6 +109,8 @@ def check_example(command, service, order_template):
                     metrics = payload["metrics"]
                     assert set(metrics) <= {"response_time", "status_code", "payload_size"}, metrics
                     assert metrics["response_time"] >= 0, metrics
+                    if service == "express-demo-app":
+                        assert type(metrics["payload_size"]) is int and metrics["payload_size"] > 0, metrics
                     actual.append((payload["endpoint"], metrics["status_code"]))
                 assert sorted(actual) == [
                     (f"GET:{order_template}", 200),

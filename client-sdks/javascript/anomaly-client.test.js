@@ -349,7 +349,12 @@ describe('AnomalyClient', () => {
       expect(typeof middleware).toBe('function');
     });
 
-    test('should track a JSON response once after send with the final status and length', async () => {
+    test.each([
+      ['1024', 1024],
+      [undefined, 0],
+      ['-1', 0],
+      ['invalid', 0],
+    ])('should track a JSON response once and normalize content-length %s', async (header, expectedSize) => {
       let finishSend;
       client.sendMetric = jest.fn(() => new Promise(resolve => { finishSend = resolve; }));
 
@@ -366,7 +371,7 @@ describe('AnomalyClient', () => {
         statusCode: 200,
         get: jest.fn(),
         send: jest.fn(() => {
-          res.get.mockReturnValue('1024');
+          res.get.mockReturnValue(header);
           res.emit('finish');
           return res;
         }),
@@ -396,7 +401,7 @@ describe('AnomalyClient', () => {
       expect(metric.endpoint).toBe('GET:/api/users');
       expect(metric.metrics.status_code).toBe(201);
       expect(metric.metrics.response_time).toBe(10);
-      expect(metric.metrics.payload_size).toBe('1024');
+      expect(metric.metrics.payload_size).toBe(expectedSize);
       finishSend();
     });
 

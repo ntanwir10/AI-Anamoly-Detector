@@ -7,7 +7,7 @@ import { resolve, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const cwd = resolve(process.argv[2] ?? ".");
-const project = "anomaly-plan-qa";
+const project = process.env.ANOMALY_QUALIFICATION_PROJECT || "anomaly-plan-qa";
 const fixture = join(cwd, "fixture");
 const sourceFiles = [
   "deployments/docker-compose.production.yml",
@@ -170,6 +170,23 @@ async function verifyLoad() {
 }
 
 async function verifyFailover() {
+  const ingest = {
+    auth: bearer, method: "POST", id: randomUUID(),
+    payload: { service: "qualification", endpoint: "GET:/api/data", metrics: { status_code: 200, response_time: 15 } },
+  };
+  const before = Number(redis("redis-stack", "XLEN", "detailed-metrics"));
+  const [accepted, duplicate] = await Promise.all([
+    request("/api/metrics", ingest),
+    request("/api/metrics", ingest),
+  ]);
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(duplicate, accepted);
+  const conflict = await request("/api/metrics", {
+    ...ingest, payload: { ...ingest.payload, endpoint: "GET:/api/error" },
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(Number(redis("redis-stack", "XLEN", "detailed-metrics")), before + 1);
+
   const alertId = redis("redis-stack", "XADD", "anomaly-alerts", "MAXLEN", "=", "100", "*",
     "message", "Redis recovery drill", "severity", "high", "source", "qualification");
   await until("replica did not receive the recovery alert", () =>
@@ -184,13 +201,15 @@ async function verifyFailover() {
   [...sourceFiles, "deployments/qualification/promoted.yml"]);
   await until("history did not recover the original ID after promotion", async () =>
     (await json("/api/anomalies")).some(({ id }) => id === alertId));
-  assert.equal((await request("/api/metrics", {
-    auth: bearer, method: "POST", id: randomUUID(),
-    payload: { service: "qualification", endpoint: "GET:/api/data", metrics: { status_code: 200, response_time: 15 } },
-  })).status, 200);
+  assert.deepEqual(await request("/api/metrics", ingest), accepted);
+  assert.equal(Number(redis("redis-recovery", "XLEN", "detailed-metrics")), before + 1);
+  assert.equal((await request("/api/metrics", { ...ingest, id: randomUUID() })).status, 200);
+  assert.equal(Number(redis("redis-recovery", "XLEN", "detailed-metrics")), before + 2);
   const resumeMs = Date.now() - started;
   assert.ok(resumeMs <= 60_000, "disposable Redis recovery exceeded 60 seconds");
-  console.log("Redis manual promotion", JSON.stringify({ verifiedAlertSurvived: true, resumeMs }));
+  console.log("Redis manual promotion", JSON.stringify({
+    verifiedAlertSurvived: true, verifiedKeyedReplay: true, resumeMs,
+  }));
 }
 
 try {

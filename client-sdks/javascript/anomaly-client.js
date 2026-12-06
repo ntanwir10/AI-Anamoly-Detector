@@ -270,10 +270,11 @@ class AnomalyClient {
 
         if (!shouldTrack) return;
 
+        const payloadSize = Number(res.get("content-length"));
         const metrics = {
           response_time: duration,
           status_code: res.statusCode,
-          payload_size: res.get("content-length") || 0,
+          payload_size: Number.isSafeInteger(payloadSize) && payloadSize >= 0 ? payloadSize : 0,
         };
 
         // Extract user ID if function provided
