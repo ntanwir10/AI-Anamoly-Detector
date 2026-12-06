@@ -1,0 +1,29 @@
+# Overlay for the Prometheus pilot.
+services:
+  aggregator:
+    profiles: [sketch-aggregator]
+
+  prometheus-pilot:
+    build: ../real-data-collector
+    environment:
+      REDIS_HOST: redis-stack
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-}
+      PROMETHEUS_JOB: ${PROMETHEUS_JOB:-}
+      PROMETHEUS_POLL_SECONDS: ${PROMETHEUS_POLL_SECONDS:-5}
+      PROMETHEUS_TIMEOUT_SECONDS: ${PROMETHEUS_TIMEOUT_SECONDS:-3}
+    depends_on:
+      redis-stack:
+        condition: service_healthy
+    networks: [app, provider]
+    restart: unless-stopped
+
+  ai-service:
+    environment:
+      FINGERPRINT_STREAM: prometheus-system-fingerprints
+
+  dashboard-bff:
+    environment:
+      FINGERPRINT_STREAM: prometheus-system-fingerprints
+
+networks:
+  provider: {}

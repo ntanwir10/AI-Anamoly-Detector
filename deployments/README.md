@@ -1,0 +1,60 @@
+# Single-host HTTPS deployment
+
+This Compose deployment uses one Redis instance with append-only persistence and one detector worker. The ingress is the only service that publishes a host port. It binds to `127.0.0.1:8443` by default. Run it with a trusted certificate and a private or otherwise controlled ingress. Plan separate availability, load, and recovery tests before relying on it for production monitoring.
+
+## Start the deployment
+
+Provide these files under `deployments/tls` or set the corresponding path variables. Relative paths are resolved from `deployments/`.
+
+| File | Override | Use |
+| --- | --- | --- |
+| `fullchain.pem` | `TLS_CERT_PATH` | TLS certificate and chain |
+| `privkey.pem` | `TLS_KEY_PATH` | TLS private key |
+| `htpasswd` | `DASHBOARD_AUTH_PATH` | Nginx Basic authentication password file |
+| `sdk-api-key` | `SDK_API_KEY_PATH` | One strong random bearer key followed by an optional newline |
+
+Keep the host directory containing credentials private. The mounted SDK key must be readable by collector UID 10001 and the password file by the Nginx worker. Files under `deployments/tls` are ignored by Git. Recreate the ingress after replacing a mounted certificate or dashboard password file.
+
+From the repository root:
+
+```bash
+docker compose -f deployments/docker-compose.production.yml config --quiet
+docker compose -f deployments/docker-compose.production.yml up -d --build --wait
+```
+
+Set `HTTPS_BIND_ADDRESS` and `HTTPS_PORT` to choose another listener. Use the dashboard username and password for the dashboard, alert and fingerprint reads, and the same-origin WebSocket upgrade. Use the bearer key for metric submission, `/config`, and the collector scrape at `/metrics`. The WebSocket requires an HTTPS `Origin` matching the request host. Collector `/health` is the unauthenticated readiness endpoint. Neither the dashboard nor the collector needs a public internal port.
+
+Ingress limits SDK writes to 30 requests per second per peer IP with a burst of 60. Oversized requests return HTTP 413. Excess writes return HTTP 429. If a separate reverse proxy fronts this ingress, the limit applies to that proxy's connection address until a trusted client-IP configuration is defined.
+
+The deployment starts no synthetic traffic. The detector waits for the configured number of clean, observed windows. Its fixed endpoint and status buckets represent a limited model contract. Set `TRAINING_TARGET` to choose the number of clean windows, with at least four. Keep only one detector writer for a given checkpoint.
+
+The deployment uses [Redis](https://hub.docker.com/_/redis), [Nginx](https://hub.docker.com/_/nginx), and [Gunicorn](https://pypi.org/project/gunicorn/27.0.1/). Kubernetes lives separately as an experimental template.
+
+## Prometheus pilot
+
+Set `PROMETHEUS_URL` to a trusted, reachable Prometheus instant query endpoint ending in `/api/v1/query`. The collector queries cumulative `http_requests_total`. It looks for `status` or `code`, and uses `method` with `route` or `path` for recognized endpoint buckets. Series without a usable endpoint label can still contribute status and volume. Set `PROMETHEUS_JOB` to restrict collection to one monitored job.
+
+For a protected source, mount the bearer token through a deployment override and set `PROMETHEUS_TOKEN_FILE` to its container path. For a private CA, mount its PEM certificate and set `PROMETHEUS_CA_FILE`. Both settings require HTTPS. The [qualification overlay](qualification/compose.yml) shows the mounts. Keep credentials out of the URL and the environment.
+
+If switching an existing Compose project, stop its `aggregator` first. Then apply the overlay:
+
+```bash
+docker compose -f deployments/docker-compose.production.yml -f deployments/docker-compose.prometheus.yml up -d --build --wait
+```
+
+The provider stream and detector checkpoint are separate from the SDK-backed defaults. The dashboard shows Prometheus collection status. Empty responses, counter resets or series changes, and failed requests create no new window. The pilot rebaselines when needed and recovers on later valid observations. Live provider compatibility and capacity depend on the metric schema and require independent tests.
+
+Version 1 detection uses endpoint and status shares plus request rate. The SDK stores latency for inspection. A latency model needs a new fingerprint version, measured latency coverage across its sources, and a separate labelled baseline.
+
+## Snapshot and restore checks
+
+For a test snapshot, ask Redis to save its current data:
+
+```bash
+docker compose -f deployments/docker-compose.production.yml exec -T redis-stack redis-cli BGSAVE
+docker compose -f deployments/docker-compose.production.yml exec -T redis-stack redis-cli INFO persistence
+```
+
+After `rdb_bgsave_in_progress` returns to `0` and `rdb_last_bgsave_status` is `ok`, copy `redis-stack:/data/dump.rdb` to protected storage with `docker compose cp`.
+
+Restore into a separate Redis instance at the same version using an empty data directory and an RDB filename configured for that instance. Start the isolated restore without an existing append-only file. Confirm expected alert IDs, sketches, and detector state before using the restored data. Test your recovery point and time objectives on representative data. The local smoke test verified snapshot loading and recovery of a known alert ID.

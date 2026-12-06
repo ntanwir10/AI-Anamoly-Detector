@@ -19,6 +19,7 @@ venv/
 
 # Docker
 *.pid
+*.rdb
 
 # React
 dashboard-ui/node_modules/
@@ -30,6 +31,7 @@ AI_ANOMALY_DETECTOR_PLAN.md
 # Misc
 .env
 .env.local
+/deployments/tls/
 .idea/
 .vscode/
 

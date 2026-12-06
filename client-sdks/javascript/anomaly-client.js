@@ -21,6 +21,18 @@
  */
 
 const fetch = require("node-fetch");
+const { randomBytes } = require("crypto");
+
+const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
+const TRANSPORT_ERRORS = new Set(["system", "request-timeout", "body-timeout"]);
+const MAX_PENDING_METRICS = 32;
+
+function uuidV4() {
+  const bytes = randomBytes(16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return bytes.toString("hex").replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
 
 class AnomalyClientError extends Error {
   constructor(message, statusCode = null) {
@@ -42,6 +54,7 @@ class AnomalyClient {
     this.apiKey = apiKey;
     this.timeout = options.timeout || 30000;
     this.retries = options.retries || 3;
+    this._pendingMetrics = 0;
 
     this.headers = {
       "Content-Type": "application/json",
@@ -64,9 +77,13 @@ class AnomalyClient {
 
     const options = {
       method,
-      headers: this.headers,
+      headers: { ...this.headers },
       timeout: this.timeout,
     };
+
+    if (method === "POST") {
+      options.headers["Idempotency-Key"] = uuidV4();
+    }
 
     if (data) {
       options.body = JSON.stringify(data);
@@ -91,6 +108,12 @@ class AnomalyClient {
 
         return await response.json();
       } catch (error) {
+        if (error instanceof AnomalyClientError) {
+          if (!RETRYABLE_STATUS_CODES.has(error.statusCode)) throw error;
+        } else if (!TRANSPORT_ERRORS.has(error.type)) {
+          throw new AnomalyClientError(error.message);
+        }
+
         lastError = error;
         if (attempt < this.retries - 1) {
           await this._sleep(Math.pow(2, attempt) * 1000); // Exponential backoff
@@ -99,7 +122,8 @@ class AnomalyClient {
     }
 
     throw new AnomalyClientError(
-      `Request failed after ${this.retries} attempts: ${lastError.message}`
+      `Request failed after ${this.retries} attempts: ${lastError.message}`,
+      lastError.statusCode
     );
   }
 
@@ -109,6 +133,21 @@ class AnomalyClient {
    */
   _sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  _sendMiddlewareMetric(metric) {
+    if (this._pendingMetrics >= MAX_PENDING_METRICS) return;
+
+    this._pendingMetrics++;
+    setImmediate(async () => {
+      try {
+        await this.sendMetric(metric);
+      } catch (error) {
+        console.warn("Failed to send metrics to anomaly detector:", error.message);
+      } finally {
+        this._pendingMetrics--;
+      }
+    });
   }
 
   /**
@@ -223,10 +262,7 @@ class AnomalyClient {
         return next();
       }
 
-      const originalSend = res.send;
-      const originalJson = res.json;
-
-      const sendMetrics = async () => {
+      res.once("finish", () => {
         const duration = Date.now() - startTime;
         const shouldTrack =
           (res.statusCode >= 400 && trackErrors) ||
@@ -252,32 +288,14 @@ class AnomalyClient {
           }
         }
 
-        try {
-          await this.sendMetric({
-            service: serviceName,
-            endpoint: `${req.method}:${req.route?.path || req.path}`,
-            metrics: metrics,
-            source_service: req.get("x-service-name") || "unknown",
-          });
-        } catch (error) {
-          // Don't let anomaly detection break the application
-          console.warn(
-            "Failed to send metrics to anomaly detector:",
-            error.message
-          );
-        }
-      };
-
-      // Override response methods to capture metrics
-      res.send = function (body) {
-        sendMetrics();
-        return originalSend.call(this, body);
-      };
-
-      res.json = function (obj) {
-        sendMetrics();
-        return originalJson.call(this, obj);
-      };
+        this._sendMiddlewareMetric({
+          service: serviceName,
+          endpoint: `${req.method}:${(req.route && req.route.path) || req.path}`,
+          metrics,
+          source_service: req.get("x-service-name") || "unknown",
+          timestamp: new Date().toISOString(),
+        });
+      });
 
       next();
     };
@@ -294,33 +312,28 @@ class AnomalyClient {
     return async (ctx, next) => {
       const startTime = Date.now();
 
-      try {
-        await next();
-      } finally {
+      ctx.res.once("finish", () => {
         const duration = Date.now() - startTime;
+        const statusCode = ctx.res.statusCode;
         const shouldTrack =
-          (ctx.status >= 400 && trackErrors) ||
-          (ctx.status < 400 && trackSuccesses);
+          (statusCode >= 400 && trackErrors) ||
+          (statusCode < 400 && trackSuccesses);
 
         if (shouldTrack) {
-          try {
-            await this.sendMetric({
-              service: serviceName,
-              endpoint: `${ctx.method}:${ctx.path}`,
-              metrics: {
-                response_time: duration,
-                status_code: ctx.status,
-                payload_size: ctx.length || 0,
-              },
-            });
-          } catch (error) {
-            console.warn(
-              "Failed to send metrics to anomaly detector:",
-              error.message
-            );
-          }
+          this._sendMiddlewareMetric({
+            service: serviceName,
+            endpoint: `${ctx.method}:${ctx.path}`,
+            metrics: {
+              response_time: duration,
+              status_code: statusCode,
+              payload_size: Number(ctx.res.getHeader("content-length")) || 0,
+            },
+            timestamp: new Date().toISOString(),
+          });
         }
-      }
+      });
+
+      await next();
     };
   }
 }

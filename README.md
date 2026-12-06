@@ -1,16 +1,16 @@
 # AI-Driven Distributed System Anomaly Detection
 
-A **production-ready**, real-time anomaly detection system for distributed microservices architecture that leverages Redis's advanced probabilistic data structures (RedisBloom) for memory-efficient data collection and RedisGears for in-database processing. An AI model analyzes data patterns to identify and predict system failures before they cascade.
+A local anomaly detection demo for distributed microservices. It uses RedisBloom to collect measurements from simulated requests, Redis Streams for fingerprints, and an Isolation Forest detector to generate alerts. RedisGears is available as a separate demonstration.
 
 **🏆 Built for the [Redis AI Challenge](https://dev.to/challenges/redis-2025-07-23?)** - This project showcases Redis as a high-performance, multi-model engine for complex data processing and analysis pipelines, demonstrating Redis capabilities far beyond traditional caching.
 
 > Competing in the **"Beyond the Cache"** challenge prompt, demonstrating how Redis can do much more than traditional caching by serving as a primary database, full-text search engine, real-time streams processor, and pub/sub messaging system.
 
-This system is designed for **real-world deployment** and includes comprehensive integration options, client SDKs, and enterprise-grade features for monitoring distributed systems at scale.
+The [Quick Start](#-quick-start) covers the loopback demo. The repository also has a [single-host HTTPS deployment](deployments/README.md) with authenticated dashboard and SDK routes, plus an experimental Prometheus overlay. See the [verification handoff](docs/audit/CLAUDE-VERIFICATION-HANDOFF.md) for tested scenarios and open deployment gates.
 
 ## 📑 Table of Contents
 
-- [🌟 Production-Ready Features](#-production-ready-features)
+- [Implemented features](#implemented-features)
 - [📚 Integration Guides](#-integration-guides)
 - [🏭 Real-World Use Cases](#-real-world-use-cases)
 - [🏗️ Architecture Overview](#️-architecture-overview)
@@ -31,16 +31,12 @@ This system is designed for **real-world deployment** and includes comprehensive
 - [🔌 Production Integration](#-production-integration)
 - [📚 Learn More](#-learn-more)
 
-## 🌟 Production-Ready Features
+## Implemented features
 
-- **🚀 Multiple Integration Methods**: Direct API, Agent-based, Service Mesh, Load Balancer integration
-- **📊 Client SDKs**: Python and JavaScript SDKs with middleware support for Express.js, Django, Spring Boot
-- **🏢 Enterprise Deployment**: Kubernetes manifests, Docker Compose production templates, auto-scaling
-- **🔒 Security**: API key authentication, TLS encryption, audit logging, network policies  
-- **📈 Monitoring**: Prometheus metrics, Grafana dashboards, health checks, alerting
-- **💼 Business Intelligence**: Custom KPI monitoring, executive dashboards, ROI tracking
-- **🔌 Real Data Integration**: Production-ready data sources, APM integration, business metrics
-- **📊 Mock Data Replacement**: Configurable real data sources, enterprise monitoring integration
+- JavaScript and Python SDKs and authenticated HTTP ingestion for application metrics, business metrics, logs, and batches.
+- Bounded alert history in Redis with a dashboard, WebSocket delivery, reconnect, and replay.
+- One HTTPS deployment with private Redis networking, separate dashboard and SDK credentials, and Redis persistence.
+- A Prometheus pilot for cumulative HTTP request counters, with a separate fingerprint stream and source status.
 
 ## 📚 Integration Guides
 
@@ -49,28 +45,28 @@ This system is designed for **real-world deployment** and includes comprehensive
 
 ## 🏭 Real-World Use Cases
 
-This anomaly detector is ready for immediate deployment in production environments with **real data sources** instead of mock data:
+The scenarios below illustrate possible uses. Validate the data contract and detection quality for your workload before adopting the pilot.
 
-### **E-Commerce Platform** (1M+ daily users)
+### E-commerce platform
 
 - Monitor 200+ API endpoints, payment flows, cart abandonment patterns
 - **Detected Anomalies**: Payment gateway failures, search service outages, mobile UI bugs
 - **Integration**: API Gateway + Direct SDK integration
-- **ROI**: Prevented $2M+ in lost revenue from early detection of checkout issues
+- **Evaluation**: Measure how quickly alerts surface checkout incidents.
 
 ### **Financial Services** (Real-time transactions)
 
 - Track transaction processing times, authentication rates, compliance metrics
 - **Detected Anomalies**: Fraud patterns, system slowdowns, regulatory violations  
 - **Integration**: Service mesh + Business metrics API
-- **ROI**: 5-10x faster incident response, reduced compliance risk
+- **Evaluation**: Measure incident response time and false positives.
 
-### **SaaS Platform** (50K+ organizations)
+### SaaS platform
 
 - Monitor feature usage, user sessions, file uploads, database performance
 - **Detected Anomalies**: Feature adoption drops, performance degradation, storage issues
 - **Integration**: Direct SDK + Log streaming
-- **ROI**: 80% reduction in false positive alerts, improved customer satisfaction
+- **Evaluation**: Measure alert precision and customer impact.
 
 ### **Quick Integration Examples**
 
@@ -99,17 +95,9 @@ app.use(client.expressMiddleware('web-api')); // One line integration
 // Automatically captures real request/response data
 ```
 
-### **Enterprise Deployment**
+### Single-host deployment
 
-```bash
-# Production deployment on Kubernetes
-kubectl apply -f deployments/kubernetes.yml
-
-# High-availability Docker setup  
-docker compose -f deployments/docker-compose.production.yml up -d
-
-# Scales to 10,000+ metrics/second with auto-scaling
-```
+Use the deployment guide for TLS and authentication files, startup commands, and the Prometheus overlay. [Deployment guide](deployments/README.md)
 
 ## 🏗️ Architecture Overview
 
@@ -146,7 +134,7 @@ graph TD
     subgraph AI & Alerting
         H[AI Anomaly Service] -- Reads from --> G
         H -- Trains model & detects anomalies --> I{Alerts}
-        I -- Publishes to --> J[Redis Pub/Sub: alerts]
+        I -- Writes to --> J[Redis Stream: anomaly-alerts]
     end
 
     subgraph Visualization
@@ -204,7 +192,7 @@ graph TD
 2. **Data Collection**: The Data Collector observes demo traffic and sends commands to Redis.
 3. **In-Database Aggregation**: RedisGears creates system fingerprints every 5 seconds.
 4. **AI Analysis**: ML models detect anomalies in simulated traffic patterns.
-5. **Alerting**: Demo alerts are published to Redis Pub/Sub for testing.
+5. **Alerting**: The detector writes demo alerts to the `anomaly-alerts` stream.
 6. **Visualization**: Dashboard displays real-time demo data and anomalies.
 
 ### How It Works
@@ -228,7 +216,7 @@ graph TD
 2. **Data Collection**: The Data Collector observes demo traffic and sends commands to Redis
 3. **In-Database Aggregation**: RedisGears creates system fingerprints every 5 seconds
 4. **AI Analysis**: ML models detect anomalies in simulated traffic patterns
-5. **Real-time Alerting**: Demo alerts are published to Redis Pub/Sub for testing
+5. **Real-time Alerting**: The dashboard follows the `anomaly-alerts` stream.
 6. **Visualization**: Dashboard displays real-time demo data and anomalies
 
 ## 📊 Enhanced Data Flow Diagram
@@ -274,7 +262,7 @@ graph TB
         end
         
         subgraph "⚡ Real-time Messaging"
-            PUBSUB[alerts<br/>Redis Pub/Sub]
+            PUBSUB[anomaly-alerts<br/>Redis Stream]
         end
     end
 
@@ -387,7 +375,7 @@ graph TB
 
 - **Live Dashboard**: WebSocket-based real-time updates
 - **Enterprise Monitoring**: Prometheus metrics and Grafana dashboards
-- **Multi-channel Alerting**: Pub/Sub integration with external systems
+- **Alert delivery**: The BFF reads the retained alert stream and sends updates through WebSockets
 
 ## 🛠️ Technology Stack
 
@@ -399,7 +387,7 @@ This project demonstrates Redis capabilities far beyond traditional caching by u
   - **RedisBloom**: Probabilistic data structures (Cuckoo Filters, Count-Min Sketch) for memory-efficient data collection
   - **RedisGears**: In-database processing for real-time data aggregation and transformation
   - **Redis Streams**: Time-series data storage for system fingerprints
-  - **Redis Pub/Sub**: Real-time alerting and event broadcasting
+  - **Redis Streams**: Retained alert history and live delivery
   
 ### **📡 Application Layer**
 
@@ -411,7 +399,7 @@ This project demonstrates Redis capabilities far beyond traditional caching by u
 
 ### **🏗️ Infrastructure & Deployment**
 
-- **Orchestration**: **Docker Compose** (development) and **Kubernetes** (production)
+- **Orchestration**: Docker Compose for the local demo and single-host HTTPS deployment
 - **Monitoring**: **Prometheus** + **Grafana** integration
 - **Security**: API key authentication, TLS encryption, network policies
 - **Scaling**: Auto-scaling, load balancing, Redis clustering support
@@ -456,13 +444,10 @@ This system showcases Redis's advanced capabilities using multiple data models i
   - **Production Ready**: Handles 10K+ metrics/second with automatic partitioning
   - **Example**: `XADD detailed-metrics * service "payment" endpoint "POST:/api/pay" metrics "{}"`
 
-#### **⚡ Real-Time Messaging (Pub/Sub)**
+#### Alert delivery and replay
 
-- **`alerts`** (Pub/Sub Channel):
-  - **Type**: Redis Pub/Sub - Real-time messaging
-  - **"Beyond Cache" Usage**: Instant anomaly broadcasting to multiple subscribers
-  - **Enterprise Integration**: WebSocket bridges, Slack notifications, PagerDuty alerts
-  - **Example**: `PUBLISH alerts "Anomaly Detected: Payment gateway error spike"`
+- `anomaly-alerts` is a Redis Stream with up to 100 entries. The BFF uses Redis IDs for history, live delivery, and replay. Alert producers use `XADD` with a safe `message`, `severity`, and `source`.
+- The demo Redis uses append-only persistence on a local Compose volume. The tested module image uses `linux/amd64`, so an ARM host needs amd64 emulation.
 
 #### **🔧 In-Database Processing (RedisGears)**
 
@@ -477,7 +462,7 @@ This system showcases Redis's advanced capabilities using multiple data models i
 ### Prerequisites
 
 - Docker and Docker Compose
-- Ports 3001, 4000, 6379, 8001, 8080 available
+- Loopback ports 3000, 3001, 4000, and 8080 available
 
 ### 1. Build and Start Services
 
@@ -498,61 +483,59 @@ docker compose logs -f
 - **Dashboard BFF API**: <http://localhost:8080>
 - **Data Collector API**: <http://localhost:4000>
 - **Service B API**: <http://localhost:3000>
-- **WebSocket Connection**: ws://localhost:8080
-- **Redis Insight**: <http://localhost:8001>
+- **WebSocket Connection**: `ws://localhost:8080/ws`
 - **Redis CLI**: `docker compose exec redis-stack redis-cli`
 
 ### 3. Monitor System
 
-1. Wait for initial training period (~5 minutes)
-2. Observe normal traffic patterns in dashboard at <http://localhost:3001>
-3. **Test Real Data Integration** (Optional):
+1. Open <http://localhost:3001> to observe clean demo traffic. The detector trains on four clean windows by default.
+2. Check BFF readiness and the latest retained records.
 
    ```bash
-   # Send real production metrics
-   curl -X POST http://localhost:4000/api/metrics \
-     -H "Content-Type: application/json" \
-     -d '{"service": "test-service", "endpoint": "GET:/api/test", "metrics": {"response_time": 150, "status_code": 200}}'
-   
-   # Send business metrics
-   curl -X POST http://localhost:4000/api/business-metrics \
-     -H "Content-Type: application/json" \
-     -d '{"metric_name": "test_kpi", "value": 100, "expected_range": [80, 120]}'
-   ```
-
-4. Monitor real-time metrics:
-
-   ```bash
-   # Check system status
+   # Check BFF read and subscription readiness
    curl http://localhost:8080/health | jq .
-   
-   # View current fingerprints (should show 100+)
+
+   # View the count of returned fingerprints
    curl http://localhost:8080/api/fingerprints | jq 'length'
-   
-   # Check detected anomalies (should show 100+)
+
+   # View the count of retained alerts
    curl http://localhost:8080/api/anomalies | jq 'length'
    ```
 
-4. Introduce anomalies by modifying service behavior
-5. Watch real-time alerts in the dashboard
+3. After the detector reports that it entered detection mode, switch the generator to incident mode. Switch it back to baseline after observing the alert.
+
+   ```bash
+   DEMO_MODE=incident docker compose up -d --no-deps service-a
+   DEMO_MODE=baseline docker compose up -d --no-deps service-a
+   ```
+
+4. To exercise dashboard delivery directly, add a synthetic alert to the retained stream.
+
+   ```bash
+   docker compose exec redis-stack redis-cli XADD anomaly-alerts MAXLEN = 100 '*' message 'Demo alert' severity high source manual
+   ```
+
+The default collector forwards simulated traffic to `service-b`. The opt-in `sdk` profile serves the experimental SDK routes at `http://127.0.0.1:5001`. See the [SDK test guide](client-sdks/README.md) for startup and test commands.
+
+After the demo has collected some traffic, `docker compose --profile gears-demo run --rm redis-gears` runs the optional Gears example once. It writes to `gears-demo-fingerprints`. The detector reads `system-fingerprints` from the Python aggregator.
 
 ## 🔧 Service Details
 
 | Service          | Port       | Purpose                                             | Technology            |
 | ---------------- | ---------- | --------------------------------------------------- | --------------------- |
-| `redis-stack`    | 6379, 8001 | Core engine + RedisBloom + RedisGears + Insight     | Redis Stack           |
+| `redis-stack`    | Internal   | Core engine with RedisBloom and Streams            | Redis Stack           |
 | `service-a`      | -          | Traffic generator (demo simulation)                 | Node.js/Express       |
 | `service-b`      | 3000       | API endpoint provider (demo simulation)             | Node.js/Express       |
-| `data-collector` | 4000       | **Enhanced metrics collection + Production APIs**   | Python/Flask          |
+| `data-collector` | 4000       | Demo forwarding and collection                    | Python/Flask          |
 | `aggregator`     | -          | Real-time data aggregation & fingerprint generation | Python                |
-| `redis-gears`    | -          | Script registration service (one-off setup)         | Python                |
+| `redis-gears`    | -          | Optional one-shot `gears-demo` job                  | Python                |
 | `ai-service`     | -          | ML model training & real-time anomaly detection     | Python + scikit-learn |
-| `dashboard-bff`  | 8080       | API & WebSocket → Redis Pub/Sub bridge              | Node.js/Express       |
+| `dashboard-bff`  | 8080       | Alert history and live WebSockets                   | Node.js/Express       |
 | `dashboard-ui`   | 3001       | React frontend with real-time dashboard             | React + WebSocket     |
 
-### **🔧 Enhanced Data Collector (Port 4000)**
+### Experimental enhanced collector
 
-The data collector has been significantly enhanced with production-ready APIs:
+The separate `enhanced_collector.py` entry point experiments with application metrics, business metrics, and log ingestion.
 
 | Endpoint Type           | Purpose                      | Integration Use Case             |
 | ----------------------- | ---------------------------- | -------------------------------- |
@@ -564,7 +547,7 @@ The data collector has been significantly enhanced with production-ready APIs:
 
 ## 📡 API Endpoints
 
-### Enhanced Data Collector (Port 4000) - **Production-Ready APIs**
+### Enhanced collector API
 
 #### **Core Integration APIs**
 
@@ -587,11 +570,13 @@ The data collector has been significantly enhanced with production-ready APIs:
 ### Dashboard BFF (Port 8080)
 
 - **GET /** - Service information and available endpoints
-- **GET /health** - Health check endpoint with anomaly count
+- **GET /health** - Readiness for Redis history reads and live alert delivery, with retained alert count
 - **GET /redis-data** - Raw Redis data structures (Count-Min Sketch, Cuckoo Filter, Streams)
 - **GET /api/fingerprints** - System fingerprint time series data for analytics
-- **GET /api/anomalies** - Detected anomalies with timestamps and severity
-- **WebSocket /** - Real-time anomaly alerts and system events
+- **GET /api/anomalies** - Up to 100 retained alerts, newest first. Set `?after=<Redis stream ID>` for newer entries only.
+- **WebSocket /ws** - Live alerts with the same ID and UTC timestamp as the history response
+
+The dashboard uses the page hostname and BFF port 8080 for the local HTTP demo. On HTTPS it uses the page origin. A reverse proxy must forward `/api/anomalies`, `/redis-data`, and the `/ws` WebSocket upgrade to the BFF. Set `REACT_APP_BFF_URL` at UI build time to override the origin. Production ingress and access controls still need validation.
 
 ### Service B - Simulated Microservice (Port 3000)
 
@@ -730,7 +715,7 @@ const endpoint = '/api/error'; // Force errors only
 1. Status code 500 frequency increases
 2. System fingerprint vectors change significantly
 3. AI model detects anomaly (prediction: -1)
-4. Alert published to Redis Pub/Sub
+4. Alert written to the Redis alert stream
 5. Dashboard displays real-time alert
 6. Anomaly count increases in `/api/anomalies` endpoint
 
@@ -786,8 +771,9 @@ ai_anamoly_detector/
 ├── service-a/                           # Traffic generator (demo simulation)
 ├── service-b/                           # API endpoint provider (demo simulation)
 ├── deployments/                         # Production deployment templates
-│   ├── docker-compose.production.yml   # High-availability Docker setup
-│   └── kubernetes.yml                  # Kubernetes manifests with auto-scaling
+│   ├── docker-compose.production.yml   # Single-host HTTPS deployment
+│   ├── docker-compose.prometheus.yml   # Optional Prometheus pilot overlay
+│   └── kubernetes.yml                  # Experimental Kubernetes template
 ├── client-sdks/                         # Production-ready integration SDKs
 │   ├── python/                          # Python client with framework middleware
 │   │   ├── anomaly_client.py           # Core client library
@@ -1366,34 +1352,9 @@ batch_metrics = [
 send_batch_metrics(batch_metrics)
 ```
 
-##### **5. Production Deployment Configuration**
+##### Single-host deployment configuration
 
-```yaml
-# docker-compose.production.yml
-version: '3.8'
-services:
-  enhanced-data-collector:
-    image: your-registry/enhanced-data-collector:latest
-    environment:
-      - REDIS_HOST=redis-stack
-      - REDIS_PORT=6379
-      - LOG_LEVEL=INFO
-      - METRICS_BATCH_SIZE=100
-      - METRICS_FLUSH_INTERVAL=5
-    ports:
-      - "4000:4000"
-    volumes:
-      - ./config/real_data_sources.yml:/app/config.yml:ro
-    depends_on:
-      - redis-stack
-    restart: unless-stopped
-    deploy:
-      replicas: 3
-      resources:
-        limits:
-          memory: 512M
-          cpus: '0.5'
-```
+Follow the TLS, authentication, and persistence instructions for the supported Compose setup. [Deployment guide](deployments/README.md)
 
 ##### **6. Health Monitoring & Configuration**
 
@@ -1535,14 +1496,11 @@ echo "Anomalies: $(curl -s http://localhost:8080/api/anomalies | jq 'length')"
 - **🔄 Multi-Model Architecture**: Single Redis instance serves as cache, database, message broker, and compute engine
 - **📈 Time-Series Analytics**: Advanced anomaly detection using Redis as a high-performance data science platform
 
-### **🚀 Production-Ready Capabilities**
+### Verified detection and deployment features
 
-- **Real-time Detection**: Continuous monitoring with sub-second response times
-- **Memory Efficient**: 1M+ service interactions tracked in ~4MB using probabilistic structures
-- **AI-Powered**: Machine learning models (Isolation Forest) adapt to system behavior patterns
-- **Enterprise Integration**: Comprehensive SDKs, Kubernetes deployment, auto-scaling
-- **Security & Compliance**: API authentication, audit logging, data encryption
-- **Monitoring & Observability**: Prometheus metrics, Grafana dashboards, health checks
+- Windowed traffic counts and a fixed Isolation Forest baseline for the demo and Prometheus pilot.
+- Authenticated SDK ingestion, persisted alert history, and a single-host HTTPS deployment.
+- Readiness checks and a collector Prometheus scrape.
 
 ### **🔌 Integration Excellence**
 
@@ -1584,7 +1542,7 @@ This project demonstrates innovative Redis usage that goes far beyond traditiona
 
 - ✅ **Probabilistic Computing**: RedisBloom for memory-efficient data structures
 - ✅ **Stream Processing**: Redis Streams for time-series data management
-- ✅ **Real-time Messaging**: Pub/Sub for instant alerting
+- ✅ **Real-time Messaging**: Stream-backed alerts and WebSocket delivery
 - ✅ **In-Database Computing**: RedisGears for server-side data processing
 
 #### **2. AI/ML Integration**
@@ -1628,24 +1586,9 @@ This project demonstrates innovative Redis usage that goes far beyond traditiona
 
 This system is designed for immediate production deployment. Choose your integration approach:
 
-### **🚀 Quick Start (5 minutes)**
+### Start integration testing
 
-```bash
-# 1. Clone and deploy
-git clone <repository-url>
-cd ai_anamoly_detector
-
-# 2. Production deployment
-docker compose -f deployments/docker-compose.production.yml up -d
-
-# 3. Integrate your first service (Python example)
-pip install -r client-sdks/python/requirements.txt
-python -c "
-from client_sdks.python.anomaly_client import AnomalyClient
-client = AnomalyClient('http://localhost:4000', api_key='your-key')
-print('Health:', client.health_check())
-"
-```
+Run the opt-in SDK profile for synthetic integration tests or configure the HTTPS deployment. [SDK guide](client-sdks/README.md) · [Deployment guide](deployments/README.md)
 
 ### **📋 Integration Approaches**
 

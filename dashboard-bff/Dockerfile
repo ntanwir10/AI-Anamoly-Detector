@@ -1,8 +1,8 @@
 FROM node:20-alpine
 WORKDIR /app
-COPY package.json package-lock.json* yarn.lock* ./
-RUN if [ -f yarn.lock ]; then yarn --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci; else npm install; fi
-COPY . .
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY index.js ./
 EXPOSE 8080
 CMD ["node", "index.js"]
 

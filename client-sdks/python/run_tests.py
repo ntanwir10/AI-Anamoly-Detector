@@ -9,20 +9,16 @@ import argparse
 import os
 
 
-def run_command(cmd, check=True):
-    """Run a command and return the result"""
-    print(f"Running: {' '.join(cmd)}")
-    result = subprocess.run(cmd, check=check, capture_output=True, text=True)
-    print(result.stdout)
-    if result.stderr:
-        print(result.stderr, file=sys.stderr)
-    return result
+def run_command(cmd):
+    """Run a command and fail if it exits unsuccessfully."""
+    print(f"Running: {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, check=True)
 
 
 def install_dependencies():
     """Install test dependencies"""
     print("📦 Installing test dependencies...")
-    run_command([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"])
+    run_command([sys.executable, "-m", "pip", "install", "-r", "test_requirements.txt"])
 
 
 def run_unit_tests():
@@ -63,7 +59,7 @@ def run_all_tests():
     """Run all tests"""
     print("🚀 Running all tests...")
     run_command(
-        [sys.executable, "-m", "pytest", "test_anomaly_client.py", "-v", "--tb=short"]
+        [sys.executable, "-m", "pytest", "test_anomaly_client.py", "-v", "--tb=short", "-m", ""]
     )
 
 
@@ -97,13 +93,6 @@ def test_example_usage():
         client = AnomalyClient("http://localhost:4000", api_key="test-key")
         print("✅ SDK imports and initializes correctly")
 
-        # Test health check if service is running
-        try:
-            health = client.health_check()
-            print(f"✅ Health check successful: {health}")
-        except Exception as e:
-            print(f"⚠️  Health check failed (service may not be running): {e}")
-
     except ImportError as e:
         print(f"❌ Import error: {e}")
         return False
@@ -114,15 +103,15 @@ def test_example_usage():
 def main():
     parser = argparse.ArgumentParser(description="Test runner for Python SDK")
     parser.add_argument("--install", action="store_true", help="Install dependencies")
-    parser.add_argument("--unit", action="store_true", help="Run unit tests only")
+    parser.add_argument("--unit", action="store_true", help="Run unit tests only (default)")
     parser.add_argument(
-        "--integration", action="store_true", help="Run integration tests only"
+        "--integration", action="store_true", help="Run integration tests against ANOMALY_COLLECTOR_URL"
     )
     parser.add_argument(
-        "--coverage", action="store_true", help="Run with coverage report"
+        "--coverage", action="store_true", help="Run unit tests with coverage report"
     )
     parser.add_argument("--example", action="store_true", help="Test example usage")
-    parser.add_argument("--all", action="store_true", help="Run all tests (default)")
+    parser.add_argument("--all", action="store_true", help="Run unit and integration tests")
 
     args = parser.parse_args()
 
@@ -139,12 +128,16 @@ def main():
     elif args.coverage:
         run_coverage()
     elif args.example:
-        test_example_usage()
-    elif args.all or not any(
-        [args.unit, args.integration, args.coverage, args.example]
-    ):
+        if not test_example_usage():
+            sys.exit(1)
+    elif args.all:
         run_all_tests()
+    else:
+        run_unit_tests()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)

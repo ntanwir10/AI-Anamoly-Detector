@@ -1,5 +1,7 @@
 # Real-World Integration Summary
 
+The scenarios below illustrate how to evaluate integrations. The local verification handoff records the checks performed against the shipped collector, Prometheus pilot, and deployment. [Verification handoff](docs/audit/CLAUDE-VERIFICATION-HANDOFF.md)
+
 ## 🌟 How This AI Anomaly Detector Would Be Used in Production
 
 ### Integration Patterns Available

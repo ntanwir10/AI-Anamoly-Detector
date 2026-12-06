@@ -1,5 +1,7 @@
 # AI Anomaly Detector - Real-World Integration Guide
 
+Use the SDK guide and single-host deployment guide for the available ingestion routes, authentication, and the Prometheus pilot. The integration patterns below describe possible extensions. [SDK guide](client-sdks/README.md) · [Deployment guide](deployments/README.md)
+
 ## 🌍 Real-World Usage Scenarios
 
 This AI Anomaly Detection system can be integrated into existing infrastructures in multiple ways:

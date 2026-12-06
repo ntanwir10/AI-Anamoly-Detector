@@ -1,8 +1,11 @@
 FROM node:20-alpine AS build
 WORKDIR /app
-COPY package.json package-lock.json* yarn.lock* ./
-RUN npm install
-COPY . .
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY public ./public
+COPY src ./src
+COPY postcss.config.js tailwind.config.js ./
+ARG REACT_APP_BFF_URL
 RUN npm run build
 
 FROM node:20-alpine

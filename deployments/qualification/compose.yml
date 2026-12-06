@@ -1,0 +1,49 @@
+# Disposable qualification overlay. Pass it after the production and Prometheus files.
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./qualification/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks: [provider]
+
+  traffic-fixture:
+    image: node:20-alpine
+    command: ["node", "/fixture/traffic.cjs"]
+    volumes:
+      - ./qualification/traffic.cjs:/fixture/traffic.cjs:ro
+      - ${QUALIFICATION_FILES:?Set QUALIFICATION_FILES to the disposable fixture directory}:/fixture/files:ro
+    networks: [provider]
+
+  prometheus-pilot:
+    environment:
+      PROMETHEUS_URL: https://traffic-fixture:9443/api/v1/query
+      PROMETHEUS_JOB: qualification
+      PROMETHEUS_POLL_SECONDS: "1"
+      PROMETHEUS_TOKEN_FILE: /fixture/prometheus-token
+      PROMETHEUS_CA_FILE: /fixture/fullchain.pem
+    secrets:
+      - source: qualification_prometheus_token
+        target: /fixture/prometheus-token
+    volumes:
+      - ${QUALIFICATION_FILES}/fullchain.pem:/fixture/fullchain.pem:ro
+    depends_on:
+      traffic-fixture:
+        condition: service_started
+
+  ai-service:
+    environment:
+      TRAINING_TARGET: "4"
+
+  redis-recovery:
+    image: redis:8.2.12-bookworm
+    command: ["redis-server", "--appendonly", "yes", "--replicaof", "redis-stack", "6379"]
+    volumes:
+      - recovery-data:/data
+    networks: [app]
+
+volumes:
+  recovery-data:
+
+secrets:
+  qualification_prometheus_token:
+    file: ${QUALIFICATION_FILES}/prometheus-token
