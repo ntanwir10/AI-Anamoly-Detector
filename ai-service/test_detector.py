@@ -1,35 +1,87 @@
+import contextlib
+import io
 import json
+import random
 import unittest
 from unittest.mock import MagicMock
 
 import redis
 
-from detector import STATUS_KEY, alert_kind, consume, fit_model, parse_vector
+from detector import STATE_KEY, STATUS_KEY, consume, parse_vector
+
+ENDPOINTS = 7
+STATUSES = ("200", "201", "400", "401", "403", "404", "409", "429", "500", "502", "503", "599")
 
 
-def fingerprint(*, failures=0):
+def window(requests=50, routes=(1,), **errors):
+    """One 5-second fingerprint, for example window(50, s500=10)."""
     vector = [0.0] * 20
-    vector[0] = (4 - failures) / 4
-    vector[1] = failures / 4
-    vector[7] = (4 - failures) / 4
-    vector[15] = failures / 4
-    vector[-1] = 2.0
+    for index, share in enumerate(routes):
+        vector[index] = share / sum(routes)
+    vector[ENDPOINTS] = (requests - sum(errors.values())) / requests
+    for status, count in errors.items():
+        vector[ENDPOINTS + STATUSES.index(status[1:])] = count / requests
+    vector[-1] = requests / 5
     return {
-        "data": json.dumps(vector),
-        "sample_count": "4",
-        "schema_version": "1",
-        "window_start_ms": "1000",
-        "window_end_ms": "3000",
+        "data": json.dumps(vector), "sample_count": str(requests), "schema_version": "1",
+        "window_start_ms": "1000", "window_end_ms": "6000",
     }
 
 
-def stream_response(entry, fields):
-    return [("system-fingerprints", [(entry, fields)])]
+class FakeRedis:
+    """Replays windows through the real consumer and keeps what it stores."""
+
+    def __init__(self, state=None):
+        self.state = dict(state or {})
+        self.alerts = []
+        self.statuses = []
+
+    def run(self, *windows, target=8):
+        self.pending = list(windows)
+        self.alerts = []
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(redis.ConnectionError):
+            consume(self, target)
+        return [alert["fingerprint_id"] for alert in self.alerts]
+
+    def hgetall(self, _):
+        return dict(self.state)
+
+    def xread(self, streams, **_):
+        if not self.pending:
+            raise redis.ConnectionError("fixture disconnect")
+        (last_id,) = streams.values()
+        entry_id = f"{int(last_id.split('-')[0]) + 1}-0"
+        return [("stream", [(entry_id, self.pending.pop(0))])]
+
+    def pipeline(self, **_):
+        return contextlib.nullcontext(self)
+
+    def xadd(self, stream, fields, **options):
+        assert (stream, options) == ("anomaly-alerts", {"maxlen": 100, "approximate": False})
+        self.alerts.append(fields)
+
+    def hset(self, key, mapping):
+        assert key == STATE_KEY
+        self.state.update(mapping)
+
+    def set(self, _, value, **__):
+        self.statuses.append(json.loads(value))
+
+    def execute(self):
+        pass
 
 
-class DetectorTests(unittest.TestCase):
+def trained(*normal, target=8):
+    """A detector that has just finished warming up. With 8 windows, the next one is number 9."""
+    store = FakeRedis()
+    assert store.run(*(normal or [window()] * target), target=target) == []
+    assert store.statuses[-1]["cleanWindows"] == target
+    return store
+
+
+class ParserTests(unittest.TestCase):
     def test_parser_rejects_legacy_nonfinite_and_inconsistent_windows(self):
-        fields = fingerprint()
+        fields = window()
         self.assertIsNotNone(parse_vector(fields))
         for update in (
             {"schema_version": "0"},
@@ -41,65 +93,175 @@ class DetectorTests(unittest.TestCase):
         ):
             self.assertIsNone(parse_vector({**fields, **update}))
 
-    def test_real_model_scores_known_clean_and_incident_fixtures(self):
-        baseline = parse_vector(fingerprint())
-        model = fit_model([baseline] * 4)
-        self.assertIsNone(alert_kind(model, baseline))
-        self.assertEqual(alert_kind(model, parse_vector(fingerprint(failures=4))), "rule")
-        scored = MagicMock()
-        scored.score_samples.return_value = [-0.7]
-        self.assertEqual(alert_kind((scored, -0.5), baseline), "model")
 
-    def test_consumer_checkpoints_and_alerts_only_after_warmup(self):
+class DetectionTests(unittest.TestCase):
+    def test_total_outage_alerts_at_once_for_every_server_error(self):
+        for status in ("s500", "s502", "s503", "s599"):
+            with self.subTest(status=status):
+                store = trained()
+                self.assertEqual(store.run(window(), window(**{status: 50})), ["10-0"])
+                alert = store.alerts[0]
+                self.assertEqual(
+                    (alert["kind"], alert["source"], alert["severity"]), ("rule", "model", "high"))
+                self.assertIn("Server errors", alert["message"])
+
+    def test_outage_during_warm_up_alerts_and_is_not_learned(self):
+        store = FakeRedis()
+        outage = window(s500=50)
+        self.assertEqual(store.run(window(), window(), outage, outage), ["3-0", "4-0"])
+        self.assertEqual(store.statuses[-1]["cleanWindows"], 2)
+        # From the very first window, with no normal traffic ever seen.
+        self.assertEqual(FakeRedis().run(*[outage] * 10), [f"{n}-0" for n in range(1, 11)])
+
+    def test_heavy_partial_failure_alerts_during_warm_up(self):
+        store = FakeRedis()
+        self.assertEqual(store.run(window(), *[window(s500=20)] * 3), ["3-0", "4-0"])
+        self.assertEqual(store.statuses[-1]["cleanWindows"], 1)
+
+    def test_partial_server_failures_alert_on_the_second_window(self):
+        for failures in (5, 10, 15):
+            with self.subTest(failures=failures):
+                self.assertEqual(
+                    trained().run(window(), *[window(s503=failures)] * 3), ["11-0", "12-0"])
+
+    def test_client_error_flood_alerts_and_names_the_cause(self):
+        for status in ("s400", "s401", "s404", "s429"):
+            with self.subTest(status=status):
+                store = trained()
+                self.assertEqual(store.run(*[window(**{status: 25})] * 2), ["10-0"])
+                self.assertEqual(store.alerts[0]["kind"], "rule")
+                self.assertIn("Client errors", store.alerts[0]["message"])
+
+    def test_one_odd_window_is_not_an_alert(self):
+        odd = window(s500=10)
+        self.assertEqual(trained().run(odd, window(), odd, window(), odd), [])
+
+    def test_alerts_stop_when_the_service_recovers(self):
+        store = trained()
+        self.assertEqual(store.run(window(s500=50), window(s500=20), *[window()] * 5), ["9-0", "10-0"])
+
+    def test_quiet_service_needs_five_failed_requests(self):
+        quiet, failed = window(1), window(1, s500=1)
+        self.assertEqual(trained(*[quiet] * 8).run(failed, quiet, failed, failed, quiet), [])
+        self.assertEqual(trained(*[quiet] * 8).run(*[failed] * 6), ["13-0", "14-0"])
+        starting = FakeRedis()
+        self.assertEqual(starting.run(*[failed] * 5), ["5-0"])
+        self.assertEqual(starting.statuses[-1]["cleanWindows"], 0)
+
+    def test_background_errors_are_learned_and_a_rise_is_still_detected(self):
+        chance = random.Random(7)
+
+        def busy(rate):
+            return window(500, s500=sum(chance.random() < rate for _ in range(500)))
+
+        for usual, worse in ((0.01, 0.08), (0.05, 0.2)):
+            with self.subTest(usual=usual):
+                store = trained(*[busy(usual) for _ in range(20)], target=20)
+                store.run(*[busy(usual) for _ in range(40)], target=20)
+                self.assertNotIn("rule", [alert["kind"] for alert in store.alerts])
+                self.assertIn("62-0", store.run(busy(worse), busy(worse), target=20))
+                self.assertEqual(store.alerts[-1]["kind"], "rule")
+
+    def test_error_rate_that_always_jumps_around_is_normal(self):
+        bursty = [window(500, s500=failed) for failed in (0, 60, 5, 45, 20, 60, 0, 30)]
+        self.assertEqual(trained(*bursty).run(*bursty, *[window(500, s500=60)] * 3), [])
+
+    def test_steady_client_errors_are_normal(self):
+        usual = window(200, s404=60)
+        self.assertEqual(trained(*[usual] * 8).run(*[usual] * 10), [])
+
+    def test_client_errors_that_drift_over_the_day_are_normal(self):
+        # 5% to 25% of requests return 404, one more percent every eight windows.
+        drift = [window(200, s404=10 + 2 * (step // 8)) for step in range(160)]
+        self.assertEqual(trained(*[window(200, s404=10)] * 8).run(*drift), [])
+
+    def test_lasting_rise_in_client_errors_alerts_then_becomes_normal(self):
+        store = trained()
+        alerts = store.run(*[window(s404=25)] * 30)
+        self.assertEqual(alerts[0], "10-0")
+        self.assertLess(len(alerts), 16)
+        self.assertEqual(store.run(*[window(s404=25)] * 10), [])
+        # Server errors never become normal this way.
+        self.assertEqual(len(trained().run(*[window(s500=20)] * 30)), 29)
+
+    def test_failures_that_creep_up_are_not_learned_as_normal(self):
+        # One more failed request in every hundred, every four windows.
+        alerts = trained(*[window(100)] * 8).run(*[window(100, s500=step // 4) for step in range(160)])
+        self.assertTrue(alerts)
+        failing_percent = (int(alerts[0].split("-")[0]) - 9) // 4
+        self.assertLess(failing_percent, 12)
+
+    def test_traffic_moving_to_one_route_alerts_then_becomes_normal(self):
+        chance = random.Random(3)
+
+        def traffic(*weights):
+            hits = chance.choices(range(len(weights)), weights, k=chance.randint(45, 55))
+            return window(len(hits), routes=[hits.count(route) for route in range(len(weights))])
+
+        store = trained(*[traffic(5, 0, 3, 2) for _ in range(20)], target=20)
+        alerts = store.run(*[traffic(0, 0, 0, 0, 0, 1) for _ in range(40)], target=20)
+        self.assertEqual(alerts[0], "22-0")
+        self.assertEqual({alert["kind"] for alert in store.alerts}, {"model"})
+        self.assertLess(int(alerts[-1].split("-")[0]), 50, "should accept the new pattern")
+
+
+class StateTests(unittest.TestCase):
+    def test_invalid_windows_only_move_the_cursor(self):
+        store = FakeRedis()
+        self.assertEqual(store.run({"data": "[1,2,3,4,5]"}, {**window(), "data": "{"}), [])
+        self.assertEqual(store.state, {"cursor": "2-0"})
+        self.assertIsNone(store.statuses[-1]["lastWindow"])
+
+    def test_baselines_survive_a_restart(self):
+        usual = window(s404=10)
+        restarted = FakeRedis(trained(*[usual] * 8).state)
+        self.assertEqual(restarted.run(*[usual] * 3), [])
+        self.assertEqual(restarted.statuses[0]["cleanWindows"], 8)
+        # A restart in the middle of an incident costs at most one window of confirmation.
+        partial = window(s500=10, s404=10)
+        self.assertEqual(restarted.run(partial), [])
+        self.assertEqual(FakeRedis(restarted.state).run(partial, partial), ["14-0"])
+        self.assertEqual(FakeRedis(restarted.state).run(window(s500=50)), ["13-0"])
+
+    def test_error_baseline_is_not_relearned_after_a_restart(self):
+        store = trained(*[window(100)] * 8)
+        self.assertEqual(store.run(*[window(100, s500=3)] * 20), [])
+        self.assertEqual(FakeRedis(store.state).run(*[window(100, s500=9)] * 2), ["30-0"])
+
+    def test_checkpoint_from_the_previous_version_still_works(self):
+        previous = {"cursor": "8-0", "training": json.dumps([parse_vector(window())] * 8)}
+        self.assertEqual(FakeRedis(previous).run(window(), window(s500=50)), ["10-0"])
+        # A larger target resumes warm-up with what was learned. A smaller one keeps the newest windows.
+        larger = FakeRedis(previous)
+        self.assertEqual(larger.run(*[window()] * 4, target=12), [])
+        self.assertEqual([status["cleanWindows"] for status in larger.statuses], [8, 9, 10, 11, 12])
+        smaller = FakeRedis(previous)
+        smaller.run(window(), target=4)
+        self.assertEqual(len(json.loads(smaller.state["training"])), 4)
+        self.assertEqual(
+            smaller.statuses[0], {"cleanWindows": 4, "targetWindows": 4, "lastWindow": None})
+
+    def test_training_never_exceeds_the_target(self):
+        store = trained()
+        store.run(*[window()] * 20)
+        self.assertEqual(len(json.loads(store.state["training"])), 8)
+        self.assertEqual(store.statuses[-1], {
+            "cleanWindows": 8, "targetWindows": 8, "lastWindow": {"startMs": 1000, "endMs": 6000},
+        })
+
+    def test_idle_stream_keeps_the_status_alive(self):
         client = MagicMock()
         client.hgetall.return_value = {}
-        pipe = client.pipeline.return_value.__enter__.return_value
-        baseline = fingerprint()
-        incident = fingerprint(failures=4)
-        client.xread.side_effect = [
-            [],
-            stream_response("1-0", {"data": "[1,2,3,4,5]"}),
-            stream_response("2-0", incident),
-            *(stream_response(f"{n}-0", baseline) for n in range(3, 8)),
-            stream_response("8-0", incident),
-            redis.ConnectionError("fixture disconnect"),
-        ]
-        with self.assertRaises(redis.ConnectionError):
+        client.xread.side_effect = [[], redis.ConnectionError("fixture disconnect")]
+        with self.assertRaises(redis.ConnectionError), contextlib.redirect_stdout(io.StringIO()):
             consume(client, 4)
-
-        self.assertEqual(pipe.execute.call_count, 8)
-        pipe.xadd.assert_called_once()
-        args, kwargs = pipe.xadd.call_args
-        self.assertEqual(args[0], "anomaly-alerts")
-        self.assertEqual(args[1]["source"], "model")
-        self.assertEqual(args[1]["kind"], "rule")
-        self.assertEqual(args[1]["fingerprint_id"], "8-0")
-        self.assertNotIn("service", args[1])
-        self.assertEqual(kwargs, {"maxlen": 100, "approximate": False})
-        window = {"startMs": 1000, "endMs": 3000}
-        self.assertEqual(pipe.hset.call_args.kwargs["mapping"], {
-            "cursor": "8-0", "last_window": json.dumps(window),
-        })
         self.assertEqual(client.set.call_count, 2)
         for write in client.set.call_args_list:
-            self.assertEqual(write.args[0], STATUS_KEY)
-            self.assertEqual(write.kwargs, {"ex": 30})
+            self.assertEqual((write.args[0], write.kwargs), (STATUS_KEY, {"ex": 30}))
             self.assertEqual(json.loads(write.args[1]), {
                 "cleanWindows": 0, "targetWindows": 4, "lastWindow": None,
             })
-        statuses = [json.loads(write.args[1]) for write in pipe.set.call_args_list]
-        self.assertIsNone(statuses[0]["lastWindow"])
-        self.assertEqual([status["cleanWindows"] for status in statuses], [0, 0, 1, 2, 3, 4, 4, 4])
-        self.assertEqual(statuses[-1]["lastWindow"], window)
 
-        client.hgetall.return_value = {
-            "cursor": "8-0",
-            "last_window": json.dumps(window),
-            "training": json.dumps([parse_vector(baseline)] * 4),
-        }
-        client.xread.reset_mock(side_effect=True)
-        client.xread.side_effect = redis.ConnectionError("fixture disconnect")
-        with self.assertRaises(redis.ConnectionError):
-            consume(client, 4)
-        client.xread.assert_called_once_with({"system-fingerprints": "8-0"}, count=1, block=10_000)
-        self.assertEqual(json.loads(client.set.call_args.args[1]), statuses[-1])
+
+if __name__ == "__main__":
+    unittest.main()
