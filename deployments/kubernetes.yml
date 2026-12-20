@@ -1,5 +1,4 @@
-# Kubernetes Deployment for AI Anomaly Detector
-# Apply with: kubectl apply -f kubernetes.yml
+# Experimental Kubernetes template. The verified deployment is documented in README.md.
 
 apiVersion: v1
 kind: Namespace

@@ -8,12 +8,21 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis-stack")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+DEMO_UPSTREAM_URL = os.getenv("DEMO_UPSTREAM_URL", "").rstrip("/")
 
 app = Flask(__name__)
 
+HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade", "content-length",
+}
+
 
 def get_redis_client() -> redis.Redis:
-    return redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+    return redis.Redis(
+        host=REDIS_HOST, port=REDIS_PORT, decode_responses=True,
+        socket_connect_timeout=2, socket_timeout=2,
+    )
 
 
 @retry(
@@ -58,14 +67,16 @@ def root():
 @app.route("/health")
 def health_check():
     try:
-        # Test Redis connection
-        redis_client.ping()
+        with redis_client.pipeline(transaction=False) as checks:
+            checks.execute_command("CMS.INFO", "endpoint-frequency")
+            checks.execute_command("CMS.INFO", "status-codes")
+            checks.execute()
         return {"status": "healthy", "redis": "connected", "timestamp": time.time()}
-    except Exception as e:
+    except redis.RedisError:
         return {
             "status": "unhealthy",
-            "redis": "disconnected",
-            "error": str(e),
+            "redis": "unavailable",
+            "error": "Redis metrics sketches are unavailable",
             "timestamp": time.time(),
         }, 503
 
@@ -93,23 +104,17 @@ def get_metrics():
         return {"error": str(e), "timestamp": time.time()}, 500
 
 
+def forward_headers(headers, exclude):
+    connection_options = {name.strip().lower() for name in headers.get("Connection", "").split(",")}
+    blocked = HOP_HEADERS | exclude | connection_options
+    return {key: value for key, value in headers.items() if key.lower() not in blocked}
+
+
 @app.route(
     "/forward/<target_service>/<path:target_path>",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
 )
 def forward(target_service: str, target_path: str):
-    # Debug logging
-    print("========== FORWARD FUNCTION CALLED ==========")
-    print(
-        f"DEBUG: Received target_service='{target_service}', target_path='{target_path}'"
-    )
-    print(
-        f"DEBUG: target_service type: {type(target_service)}, target_path type: {type(target_path)}"
-    )
-    print(f"DEBUG: Request path: {request.path}")
-    print(f"DEBUG: Request method: {request.method}")
-    print("=" * 46)
-
     # Validate that template placeholders weren't used literally
     if (
         target_service in ["<target_service>", "target_service"]
@@ -133,55 +138,48 @@ def forward(target_service: str, target_path: str):
             content_type="application/json",
         )
 
+    if not DEMO_UPSTREAM_URL or target_service != "service-b":
+        return {"error": "Demo upstream unavailable for this service"}, 404
+
     method = request.method
-    source_service = "service-a"
-    target_url = f"http://{target_service}:3000/{target_path}"
-
+    target_url = f"{DEMO_UPSTREAM_URL}/{target_path}"
     try:
-        # Forward the request with proper headers and body
-        headers = dict(request.headers)
-        headers.pop("Host", None)  # Remove Host header to avoid conflicts
-
-        # Forward request data/json for POST/PUT requests
-        request_kwargs = {"timeout": 5, "headers": headers}
-
-        if method in ["POST", "PUT", "PATCH"] and request.data:
-            if request.is_json:
-                request_kwargs["json"] = request.get_json()
-            else:
-                request_kwargs["data"] = request.data
-
-        upstream = requests.request(method, target_url, **request_kwargs)
+        upstream = requests.request(
+            method, target_url, params=request.query_string, data=request.get_data(),
+            headers=forward_headers(request.headers, {"host"}),
+            timeout=5, allow_redirects=False,
+        )
         status_code = upstream.status_code
-        endpoint_key = f"{method}:{'/' + target_path.strip('/')}"
-
-        try:
-            # Update probabilistic structures
-            redis_client.execute_command(
-                "CF.ADD", "service-calls", f"{source_service}:{target_service}"
-            )
-            redis_client.execute_command(
-                "CMS.INCRBY", "endpoint-frequency", endpoint_key, 1
-            )
-            redis_client.execute_command(
-                "CMS.INCRBY", "status-codes", str(status_code), 1
-            )
-        except Exception as e:
-            print(f"Redis update failed: {e}")
-
-        return Response(
-            upstream.content,
-            status=status_code,
+        response = Response(
+            upstream.content, status=status_code,
+            headers=forward_headers(upstream.headers, {"content-encoding"}),
             content_type=upstream.headers.get("Content-Type", "text/plain"),
         )
-    except requests.RequestException as e:
-        try:
-            redis_client.execute_command("CMS.INCRBY", "status-codes", "599", 1)
-        except Exception:
-            pass
-        return Response(
-            json.dumps({"error": str(e)}), status=502, content_type="application/json"
+    except requests.RequestException:
+        status_code = 599
+        response = Response(
+            json.dumps({"error": "Upstream request failed"}),
+            status=502, content_type="application/json",
         )
+
+    endpoint_key = f"{method}:/{target_path.strip('/')}"
+    try:
+        with redis_client.pipeline() as counts:
+            counts.execute_command("CMS.INCRBY", "endpoint-frequency", endpoint_key, 1)
+            counts.execute_command("CMS.INCRBY", "status-codes", str(status_code), 1)
+            counts.execute()
+    except redis.RedisError:
+        app.logger.warning("Redis request count update failed")
+
+    if status_code != 599:
+        try:
+            call = f"service-a:{target_service}"
+            if not redis_client.execute_command("CF.EXISTS", "service-calls", call):
+                redis_client.execute_command("CF.ADD", "service-calls", call)
+        except redis.RedisError:
+            app.logger.warning("Redis service topology update failed")
+
+    return response
 
 
 # Handle the specific case where someone uses template syntax literally

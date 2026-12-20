@@ -1,0 +1,22 @@
+# Preserve the default demo services and topology while isolating container names and host ports.
+services:
+  redis-stack:
+    container_name: !reset null
+  service-b:
+    container_name: !reset null
+    ports: !override ["127.0.0.1::3000"]
+  data-collector:
+    container_name: !reset null
+    ports: !override ["127.0.0.1::4000"]
+  service-a:
+    container_name: !reset null
+  aggregator:
+    container_name: !reset null
+  ai-service:
+    container_name: !reset null
+  dashboard-bff:
+    container_name: !reset null
+    ports: !override ["127.0.0.1::8080"]
+  dashboard-ui:
+    container_name: !reset null
+    ports: !override ["127.0.0.1::3000"]

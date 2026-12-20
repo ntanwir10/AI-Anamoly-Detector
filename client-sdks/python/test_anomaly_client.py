@@ -4,8 +4,10 @@ Comprehensive test suite for AI Anomaly Detector Python Client SDK
 
 import pytest
 import json
-import requests_mock
+import os
+import requests
 from datetime import datetime
+from threading import Event
 from unittest.mock import Mock, patch
 import logging
 
@@ -45,27 +47,24 @@ class TestAnomalyClient:
         client = AnomalyClient("http://test.com/")
         assert client.base_url == "http://test.com"
 
-    @requests_mock.Mocker()
-    def test_health_check_success(self, m):
+    def test_health_check_success(self, requests_mock):
         """Test successful health check"""
         expected_response = {"status": "healthy", "redis_connected": True}
-        m.get(f"{self.base_url}/health", json=expected_response)
+        requests_mock.get(f"{self.base_url}/health", json=expected_response)
 
         result = self.client.health_check()
         assert result == expected_response
 
-    @requests_mock.Mocker()
-    def test_health_check_failure(self, m):
+    def test_health_check_failure(self, requests_mock):
         """Test failed health check"""
-        m.get(f"{self.base_url}/health", status_code=500, json={"error": "Redis connection failed"})
+        requests_mock.get(f"{self.base_url}/health", status_code=500, json={"error": "Redis connection failed"})
 
         with pytest.raises(AnomalyClientError) as exc_info:
             self.client.health_check()
         
         assert "Redis connection failed" in str(exc_info.value)
 
-    @requests_mock.Mocker()
-    def test_send_metric_success(self, m):
+    def test_send_metric_success(self, requests_mock):
         """Test successful metric sending"""
         metric_data = {
             "service": "test-service",
@@ -76,23 +75,22 @@ class TestAnomalyClient:
             }
         }
         expected_response = {"status": "success", "metric_id": "12345"}
-        m.post(f"{self.base_url}/api/metrics", json=expected_response)
+        requests_mock.post(f"{self.base_url}/api/metrics", json=expected_response)
 
         result = self.client.send_metric(metric_data)
         assert result == expected_response
         
         # Verify request was made correctly
-        request = m.last_request
+        request = requests_mock.last_request
         request_data = json.loads(request.text)
         assert request_data["service"] == "test-service"
         assert request_data["endpoint"] == "GET:/api/users"
         assert "timestamp" in request_data  # Should auto-add timestamp
 
-    @requests_mock.Mocker()
-    def test_send_business_metric_success(self, m):
+    def test_send_business_metric_success(self, requests_mock):
         """Test successful business metric sending"""
         expected_response = {"status": "success", "metric_id": "67890"}
-        m.post(f"{self.base_url}/api/business-metrics", json=expected_response)
+        requests_mock.post(f"{self.base_url}/api/business-metrics", json=expected_response)
 
         result = self.client.send_business_metric(
             "daily_revenue", 
@@ -103,7 +101,7 @@ class TestAnomalyClient:
         assert result == expected_response
 
         # Verify request data
-        request = m.last_request
+        request = requests_mock.last_request
         request_data = json.loads(request.text)
         assert request_data["metric_name"] == "daily_revenue"
         assert request_data["value"] == 45000
@@ -111,11 +109,10 @@ class TestAnomalyClient:
         assert request_data["metadata"]["currency"] == "USD"
         assert "timestamp" in request_data
 
-    @requests_mock.Mocker()
-    def test_send_log_success(self, m):
+    def test_send_log_success(self, requests_mock):
         """Test successful log sending"""
         expected_response = {"status": "success", "log_id": "log123"}
-        m.post(f"{self.base_url}/api/logs", json=expected_response)
+        requests_mock.post(f"{self.base_url}/api/logs", json=expected_response)
 
         result = self.client.send_log(
             "ERROR", 
@@ -126,7 +123,7 @@ class TestAnomalyClient:
         assert result == expected_response
 
         # Verify request data
-        request = m.last_request
+        request = requests_mock.last_request
         request_data = json.loads(request.text)
         assert request_data["log_level"] == "ERROR"
         assert request_data["message"] == "Database timeout"
@@ -134,8 +131,7 @@ class TestAnomalyClient:
         assert request_data["context"]["user_id"] == "12345"
         assert "timestamp" in request_data
 
-    @requests_mock.Mocker()
-    def test_send_batch_success(self, m):
+    def test_send_batch_success(self, requests_mock):
         """Test successful batch sending"""
         batch_data = [
             {
@@ -151,42 +147,39 @@ class TestAnomalyClient:
             }
         ]
         expected_response = {"status": "success", "processed": 2}
-        m.post(f"{self.base_url}/api/batch", json=expected_response)
+        requests_mock.post(f"{self.base_url}/api/batch", json=expected_response)
 
         result = self.client.send_batch(batch_data)
         assert result == expected_response
 
         # Verify request data
-        request = m.last_request
+        request = requests_mock.last_request
         request_data = json.loads(request.text)
         assert len(request_data["metrics"]) == 2
 
-    @requests_mock.Mocker()
-    def test_get_config_success(self, m):
+    def test_get_config_success(self, requests_mock):
         """Test successful config retrieval"""
         expected_config = {
             "redis_structures": {"service-calls": "cuckoo_filter"},
             "version": "1.0.0"
         }
-        m.get(f"{self.base_url}/config", json=expected_config)
+        requests_mock.get(f"{self.base_url}/config", json=expected_config)
 
         result = self.client.get_config()
         assert result == expected_config
 
-    @requests_mock.Mocker()
-    def test_network_error_handling(self, m):
+    def test_network_error_handling(self, requests_mock):
         """Test network error handling"""
-        m.get(f"{self.base_url}/health", exc=requests.exceptions.ConnectionError)
+        requests_mock.get(f"{self.base_url}/health", exc=requests.exceptions.ConnectionError)
 
         with pytest.raises(AnomalyClientError) as exc_info:
             self.client.health_check()
         
         assert "Network error" in str(exc_info.value)
 
-    @requests_mock.Mocker()
-    def test_http_error_handling(self, m):
+    def test_http_error_handling(self, requests_mock):
         """Test HTTP error handling"""
-        m.get(f"{self.base_url}/health", status_code=404, text="Not found")
+        requests_mock.get(f"{self.base_url}/health", status_code=404, text="Not found")
 
         with pytest.raises(AnomalyClientError) as exc_info:
             self.client.health_check()
@@ -201,6 +194,8 @@ class TestAnomalyMiddleware:
         """Setup test middleware"""
         self.client = Mock(spec=AnomalyClient)
         self.middleware = AnomalyMiddleware(self.client, "test-service")
+        self.sent = Event()
+        self.client.send_metric.side_effect = lambda _: self.sent.set()
 
     def test_middleware_initialization(self):
         """Test middleware initialization"""
@@ -209,10 +204,9 @@ class TestAnomalyMiddleware:
 
     def test_track_request_success(self):
         """Test successful request tracking"""
-        self.client.send_metric.return_value = {"status": "success"}
-
         self.middleware.track_request("GET", "/api/users", 200, 150.5)
 
+        assert self.sent.wait(2)
         self.client.send_metric.assert_called_once()
         call_args = self.client.send_metric.call_args[0][0]
         assert call_args["service"] == "test-service"
@@ -222,11 +216,11 @@ class TestAnomalyMiddleware:
 
     def test_track_request_with_extra_metrics(self):
         """Test request tracking with extra metrics"""
-        self.client.send_metric.return_value = {"status": "success"}
         extra_metrics = {"payload_size": 1024, "user_id": "12345"}
 
         self.middleware.track_request("POST", "/api/orders", 201, 200.0, extra_metrics)
 
+        assert self.sent.wait(2)
         call_args = self.client.send_metric.call_args[0][0]
         assert call_args["metrics"]["payload_size"] == 1024
         assert call_args["metrics"]["user_id"] == "12345"
@@ -235,10 +229,36 @@ class TestAnomalyMiddleware:
         """Test middleware error handling doesn't break application"""
         self.client.send_metric.side_effect = AnomalyClientError("Network error")
 
-        # Should not raise exception
-        with patch('logging.warning') as mock_warning:
+        with patch('logging.warning', side_effect=lambda *args: self.sent.set()) as mock_warning:
             self.middleware.track_request("GET", "/api/users", 500, 1000)
+            assert self.sent.wait(2)
             mock_warning.assert_called_once()
+
+    def test_track_request_drops_newest_when_background_sender_is_full(self):
+        started = Event()
+        release = Event()
+        paths = []
+
+        def send(metric):
+            paths.append(metric["endpoint"])
+            if len(paths) == 1:
+                started.set()
+                assert release.wait(2)
+            if len(paths) == 33:
+                self.sent.set()
+
+        self.client.send_metric.side_effect = send
+        self.middleware.track_request("GET", "/0", 200, 10)
+        try:
+            assert started.wait(2)
+            for i in range(1, 41):
+                self.middleware.track_request("GET", f"/{i}", 200, 10)
+            assert paths == ["GET:/0"]
+        finally:
+            release.set()
+
+        assert self.sent.wait(2)
+        assert paths == [f"GET:/{i}" for i in range(33)]
 
 
 class TestRequestTimer:
@@ -253,8 +273,7 @@ class TestRequestTimer:
         """Test timer with successful execution"""
         self.client.send_metric.return_value = {"status": "success"}
 
-        with self.timer:
-            # Simulate some work
+        with patch("anomaly_client.time.time", side_effect=[1000.0, 1000.125]), self.timer:
             pass
 
         self.client.send_metric.assert_called_once()
@@ -262,7 +281,7 @@ class TestRequestTimer:
         assert call_args["service"] == "test-service"
         assert call_args["endpoint"] == "GET:/api/test"
         assert call_args["metrics"]["status_code"] == 200
-        assert call_args["metrics"]["response_time"] > 0
+        assert call_args["metrics"]["response_time"] == 125
 
     def test_timer_with_exception(self):
         """Test timer when exception occurs"""
@@ -327,31 +346,22 @@ class TestIntegration:
     """Integration tests with actual HTTP server"""
 
     def setup_method(self):
-        """Setup integration test"""
-        self.client = AnomalyClient("http://localhost:4000", timeout=5)
+        url = os.environ.get("ANOMALY_COLLECTOR_URL")
+        if not url:
+            pytest.fail("Set ANOMALY_COLLECTOR_URL to the enhanced collector base URL")
+        self.client = AnomalyClient(url, api_key=os.environ.get("ANOMALY_API_KEY"), timeout=5)
 
     def test_integration_health_check(self):
-        """Test health check against running service"""
-        # This test requires the data collector to be running
-        try:
-            result = self.client.health_check()
-            assert "status" in result
-        except AnomalyClientError:
-            pytest.skip("Data collector not running")
+        assert self.client.health_check()["status"] == "healthy"
 
     def test_integration_send_metric(self):
-        """Test sending metric to running service"""
-        try:
-            result = self.client.send_metric({
-                "service": "test-integration",
-                "endpoint": "GET:/api/test",
-                "metrics": {"response_time": 100, "status_code": 200}
-            })
-            assert "status" in result or "success" in str(result).lower()
-        except AnomalyClientError:
-            pytest.skip("Data collector not running")
+        result = self.client.send_metric({
+            "service": "test-integration",
+            "endpoint": "GET:/api/test",
+            "metrics": {"response_time": 100, "status_code": 200}
+        })
+        assert result["status"] == "success"
 
 
 if __name__ == "__main__":
-    # Run tests
-    pytest.main([__file__, "-v", "--tb=short"])
+    raise SystemExit(pytest.main([__file__, "-v", "--tb=short"]))

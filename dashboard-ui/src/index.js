@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { advanceAlertCursor, dashboardEndpoints, isAlert, mergeAlerts } from "./alert-feed";
 import "./styles.css";
 
 // shadcn/ui components
@@ -18,17 +19,12 @@ import { ButtonGroup, ButtonGroupItem } from "./components/ui/button-group";
 import {
   Activity,
   AlertTriangle,
-  CheckCircle,
-  Database,
   Globe,
   Monitor,
   Network,
   Server,
   Wifi,
   WifiOff,
-  Zap,
-  TrendingUp,
-  Clock,
   Hash,
   Terminal,
   Filter,
@@ -36,6 +32,8 @@ import {
   RotateCcw,
   ChevronUp,
 } from "lucide-react";
+
+const endpoints = dashboardEndpoints(window.location, process.env.REACT_APP_BFF_URL);
 
 // Utility function to format timestamps for display
 function formatTimestamp(timestamp) {
@@ -161,7 +159,7 @@ function DataPoint({ label, value, isNew = false, statusCode = null }) {
 function ConnectionStatus({ status }) {
   const isConnected = status === "Connected";
   return (
-    <div className="connection-indicator">
+    <div className="connection-indicator" role="status">
       {isConnected ? (
         <Wifi className="h-4 w-4 text-green-400" />
       ) : (
@@ -184,7 +182,7 @@ function AlertFilter({
   const limits = [10, 25, 50, 100];
 
   return (
-    <div className="flex items-center justify-between">
+    <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex items-center space-x-4">
         <div className="flex items-center space-x-2">
           <Filter className="h-4 w-4 text-blue-400" />
@@ -195,6 +193,7 @@ function AlertFilter({
             <ButtonGroupItem
               key={limit}
               active={alertLimit === limit}
+              aria-pressed={alertLimit === limit}
               onClick={() => onLimitChange(limit)}
             >
               {limit}
@@ -216,7 +215,7 @@ function AlertFilter({
             className="flex items-center space-x-1 text-xs text-red-400 hover:text-red-300 transition-colors"
           >
             <RotateCcw className="h-3 w-3" />
-            <span>Clear All</span>
+            <span>Dismiss for this visit</span>
           </button>
         )}
       </div>
@@ -233,32 +232,42 @@ function RedisBloomViewer() {
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [lastUpdate, setLastUpdate] = useState(null);
+  const [detector, setDetector] = useState(null);
 
   useEffect(() => {
+    let active = true;
+    let pollTimer;
+    let request;
     const fetchRedisData = async () => {
+      request = new AbortController();
+      const timeout = setTimeout(() => request.abort(), 5000);
       try {
-        setError(null);
-        const response = await fetch(
-          `http://${window.location.hostname}:8080/redis-data`
-        );
-        if (!response.ok) {
-          throw new Error(`HTTP error! status: ${response.status}`);
-        }
+        const response = await fetch(endpoints.metrics, { signal: request.signal });
         const data = await response.json();
-        setRedisData(data);
-        setLastUpdate(new Date().toLocaleTimeString());
-      } catch (error) {
-        console.error("Failed to fetch Redis data:", error);
-        setError(error.message);
+        if (!active) return;
+        setDetector(data.detector ?? null);
+        setError(response.ok ? null : "The backend could not read metrics.");
+        if (response.ok) setRedisData(data);
+      } catch {
+        if (active) {
+          setDetector(null);
+          setError("The metrics request failed.");
+        }
       } finally {
-        setLoading(false);
+        clearTimeout(timeout);
+        if (active) {
+          setLoading(false);
+          pollTimer = setTimeout(fetchRedisData, 5000);
+        }
       }
     };
 
     fetchRedisData();
-    const interval = setInterval(fetchRedisData, 5000);
-    return () => clearInterval(interval);
+    return () => {
+      active = false;
+      clearTimeout(pollTimer);
+      request.abort();
+    };
   }, []);
 
   if (loading) {
@@ -274,20 +283,50 @@ function RedisBloomViewer() {
     );
   }
 
+  const detectorLabels = {
+    warming_up: `Warming up (${detector?.cleanWindows}/${detector?.targetWindows} clean windows)`,
+    idle: "Idle (waiting for traffic)",
+    stale: "Stale (no recent traffic windows)",
+    active: "Active (processing traffic windows)",
+  };
+  const detectorStatus = (
+    <p role="status" className="col-span-full text-sm text-muted-foreground">
+      Detector: {detectorLabels[detector?.state] ?? "Unavailable"}
+    </p>
+  );
+
   if (error) {
     return (
-      <Alert variant="destructive" className="mb-6">
-        <AlertTriangle className="h-4 w-4" />
-        <AlertTitle>Data Stream Error</AlertTitle>
-        <AlertDescription>
-          {error} - Check network connectivity and backend services.
-        </AlertDescription>
-      </Alert>
+      <div className="space-y-2">
+        {detectorStatus}
+        <Alert variant="destructive">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Metrics unavailable</AlertTitle>
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      </div>
     );
   }
 
+  const sourceStatus = {
+    baseline: "Collecting baseline",
+    published: "Receiving metrics",
+    idle: "No new requests",
+    empty: "No series returned",
+    reset: "Rebuilding the baseline",
+    provider_error: "Provider unavailable",
+    redis_error: "Redis write failed",
+    unavailable: "Source status unavailable",
+  };
+
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-2 gap-6">
+      {detectorStatus}
+      {redisData.sourceHealth && (
+        <p role="status" className="col-span-full text-sm text-muted-foreground">
+          Prometheus: {sourceStatus[redisData.sourceHealth] ?? sourceStatus.unavailable}
+        </p>
+      )}
       {/* Endpoint Frequency */}
       <TechnicalMetricCard
         title="Endpoint Frequency"
@@ -302,35 +341,9 @@ function RedisBloomViewer() {
                     <DataPoint key={endpoint} label={endpoint} value={count} />
                   )
                 )
-              : // Test data to demonstrate scrolling when no real data
-                [
-                  "/api/users",
-                  "/api/orders",
-                  "/api/products",
-                  "/api/auth",
-                  "/api/data",
-                  "/api/reports",
-                  "/api/analytics",
-                  "/api/settings",
-                  "/api/admin",
-                  "/api/health",
-                  "/api/status",
-                  "/api/logs",
-                  "/api/dashboard",
-                  "/api/notifications",
-                  "/api/billing",
-                  "/api/inventory",
-                  "/api/customers",
-                  "/api/suppliers",
-                  "/api/categories",
-                  "/api/search",
-                ].map((endpoint) => (
-                  <DataPoint
-                    key={endpoint}
-                    label={endpoint}
-                    value={Math.floor(Math.random() * 1000)}
-                  />
-                ))}
+              : (
+                  <p className="p-2 text-sm text-muted-foreground">No endpoint counts yet</p>
+                )}
           </div>
         </div>
       </TechnicalMetricCard>
@@ -353,19 +366,9 @@ function RedisBloomViewer() {
                     isNew={["500", "502", "503"].includes(code)}
                   />
                 ))
-              : // Test data to demonstrate scrolling when no real data
-                [
-                  200, 201, 202, 204, 206, 301, 302, 304, 400, 401, 403, 404,
-                  405, 409, 422, 429, 500, 502, 503, 504,
-                ].map((code) => (
-                  <DataPoint
-                    key={code}
-                    label={`HTTP ${code}`}
-                    value={Math.floor(Math.random() * 100)}
-                    statusCode={code.toString()}
-                    isNew={code >= 500}
-                  />
-                ))}
+              : (
+                  <p className="p-2 text-sm text-muted-foreground">No status counts yet</p>
+                )}
           </div>
         </div>
       </TechnicalMetricCard>
@@ -378,37 +381,17 @@ function RedisBloomViewer() {
       >
         <div className="scroll-container scroll-fade-both border border-blue-500/10 rounded-md bg-slate-950/30">
           <div className="scroll-content max-h-64 tech-scrollbar space-y-2 p-2">
-            {redisData.serviceCalls.length > 0
+            {redisData.serviceCalls?.length > 0
               ? redisData.serviceCalls.map((call, index) => (
                   <div key={index} className="data-point">
                     {call}
                   </div>
                 ))
-              : // Test data to demonstrate scrolling when no real data
-                [
-                  "service-a→service-b",
-                  "service-b→data-collector",
-                  "data-collector→redis",
-                  "aggregator→redis",
-                  "ai-service→redis",
-                  "dashboard-bff→redis",
-                  "service-a→dashboard-bff",
-                  "redis-gears→redis",
-                  "data-collector→ai-service",
-                  "service-b→aggregator",
-                  "dashboard-ui→dashboard-bff",
-                  "service-a→data-collector",
-                  "ai-service→dashboard-bff",
-                  "aggregator→dashboard-bff",
-                  "redis→redis-gears",
-                  "dashboard-bff→service-a",
-                  "service-b→redis-gears",
-                  "data-collector→dashboard-bff",
-                ].map((call, index) => (
-                  <div key={index} className="data-point">
-                    {call}
-                  </div>
-                ))}
+              : (
+                  <p className="p-2 text-sm text-muted-foreground">
+                    {redisData.serviceCalls === null ? "Service topology unavailable" : "No service calls yet"}
+                  </p>
+                )}
           </div>
         </div>
       </TechnicalMetricCard>
@@ -422,9 +405,9 @@ function RedisBloomViewer() {
         <div className="scroll-container scroll-fade-both border border-blue-500/10 rounded-md bg-slate-950/30">
           <div className="scroll-content max-h-64 tech-scrollbar space-y-2 p-2">
             {redisData.systemFingerprints.length > 0
-              ? redisData.systemFingerprints.map((fp, index) => (
+              ? redisData.systemFingerprints.map((fp) => (
                   <div
-                    key={index}
+                    key={fp.streamId}
                     className="p-2 rounded-md bg-slate-800/50 border border-blue-500/20"
                   >
                     <div className="flex items-center justify-between mb-1">
@@ -438,30 +421,9 @@ function RedisBloomViewer() {
                     </div>
                   </div>
                 ))
-              : // Test data to demonstrate scrolling when no real data
-                Array.from({ length: 15 }, (_, index) => ({
-                  timestamp: new Date(Date.now() - index * 60000).toISOString(),
-                  data: `${Math.random()
-                    .toString(36)
-                    .substring(2, 15)}${Math.random()
-                    .toString(36)
-                    .substring(2, 15)}`,
-                })).map((fp, index) => (
-                  <div
-                    key={index}
-                    className="p-2 rounded-md bg-slate-800/50 border border-blue-500/20"
-                  >
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs text-blue-400 font-mono">
-                        {formatTimestamp(fp.timestamp)}
-                      </span>
-                      <Hash className="h-3 w-3 text-muted-foreground" />
-                    </div>
-                    <div className="data-stream-fingerprint text-green-400">
-                      {fp.data}
-                    </div>
-                  </div>
-                ))}
+              : (
+                  <p className="p-2 text-sm text-muted-foreground">No fingerprints yet</p>
+                )}
           </div>
         </div>
       </TechnicalMetricCard>
@@ -506,126 +468,88 @@ function ScrollToTop() {
 }
 
 function App() {
-  const [status, setStatus] = useState("NORMAL");
   const [logs, setLogs] = useState([]);
   const [alertLimit, setAlertLimit] = useState(25);
   const [connectionStatus, setConnectionStatus] = useState("Connecting...");
-  const [systemStats, setSystemStats] = useState({
-    uptime: "00:00:00",
-    totalAlerts: 0,
-    activeConnections: 1,
-  });
+  const [historyStatus, setHistoryStatus] = useState("loading");
+  const dismissalRevision = useRef(0);
 
-  // Fetch existing anomalies on component mount
   useEffect(() => {
-    const fetchExistingAnomalies = async () => {
+    let historyRequest;
+    let loadedSnapshot = false;
+    let historySynchronized = false;
+    let cursor = null;
+    let liveCursor = null;
+    let socket;
+    let reconnectTimer;
+    let reconnectDelay = 1000;
+
+    const loadHistory = async () => {
+      historyRequest?.abort();
+      historySynchronized = false;
+      const controller = new AbortController();
+      historyRequest = controller;
+      const revisionAtRequest = dismissalRevision.current;
+      const url = new URL(endpoints.history);
+      if (loadedSnapshot && cursor) url.searchParams.set("after", cursor);
       try {
-        const response = await fetch("http://localhost:8080/api/anomalies");
-        if (response.ok) {
-          const anomalies = await response.json();
-          // Convert API anomalies to the format expected by the UI
-          const formattedAnomalies = anomalies.map((anomaly) => ({
-            id: anomaly.id,
-            timestamp: anomaly.timestamp,
-            message: anomaly.message,
-            severity: anomaly.severity,
-          }));
-          setLogs(formattedAnomalies);
-          setSystemStats((prev) => ({
-            ...prev,
-            totalAlerts: anomalies.length,
-          }));
-          // Set status to ANOMALOUS if there are existing anomalies
-          if (anomalies.length > 0) {
-            setStatus("ANOMALOUS");
-          }
+        const response = await fetch(url.href, { signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const alerts = await response.json();
+        if (!Array.isArray(alerts)) throw new Error("Invalid alert history");
+        if (controller.signal.aborted) return;
+        loadedSnapshot = true;
+        cursor = advanceAlertCursor(liveCursor, alerts);
+        liveCursor = cursor;
+        historySynchronized = true;
+        if (revisionAtRequest === dismissalRevision.current) {
+          setLogs((previous) => mergeAlerts(previous, alerts));
         }
-      } catch (error) {
-        console.error("Failed to fetch existing anomalies:", error);
+        setHistoryStatus("loaded");
+      } catch {
+        if (!controller.signal.aborted) setHistoryStatus("unavailable");
       }
     };
 
-    fetchExistingAnomalies();
+    const connect = () => {
+      socket = new WebSocket(endpoints.websocket);
+      socket.onopen = () => {
+        reconnectDelay = 1000;
+        setConnectionStatus("Connected");
+        loadHistory();
+      };
+      socket.onmessage = (event) => {
+        try {
+          const alert = JSON.parse(event.data);
+          if (!isAlert(alert)) return;
+          liveCursor = advanceAlertCursor(liveCursor, [alert]);
+          if (historySynchronized) cursor = liveCursor;
+          setLogs((previous) => mergeAlerts([alert], previous));
+        } catch {
+          console.warn("Ignored malformed alert frame");
+        }
+      };
+      socket.onclose = () => {
+        historySynchronized = false;
+        setConnectionStatus("Reconnecting...");
+        if (!historyRequest) loadHistory();
+        reconnectTimer = setTimeout(connect, reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+      };
+    };
+    connect();
+
+    return () => {
+      clearTimeout(reconnectTimer);
+      historyRequest?.abort();
+      socket.onopen = socket.onmessage = socket.onclose = null;
+      socket.close();
+    };
   }, []);
-
-  useEffect(() => {
-    const ws = new WebSocket(`ws://${window.location.hostname}:8080`);
-
-    ws.onopen = () => {
-      setConnectionStatus("Connected");
-    };
-
-    ws.onmessage = (event) => {
-      const msg = JSON.parse(event.data);
-      setStatus("ANOMALOUS");
-
-      // Ensure we have a valid timestamp - prioritize ts field from WebSocket
-      let timestamp;
-      if (msg.ts) {
-        timestamp = msg.ts; // Use the ts field directly as it's already ISO string
-      } else if (msg.timestamp) {
-        timestamp = msg.timestamp;
-      } else {
-        timestamp = new Date().toISOString();
-      }
-
-      setLogs((prev) => [
-        {
-          ...msg,
-          timestamp: timestamp,
-          id: Date.now(),
-          message: msg.message || msg.data || msg.anomaly || "Anomaly detected",
-        },
-        ...prev,
-      ]);
-      setSystemStats((prev) => ({
-        ...prev,
-        totalAlerts: prev.totalAlerts + 1,
-      }));
-    };
-
-    ws.onclose = () => {
-      setConnectionStatus("Disconnected");
-    };
-
-    ws.onerror = () => {
-      setConnectionStatus("Connection Error");
-    };
-
-    return () => ws.close();
-  }, []);
-
-  // Update uptime
-  useEffect(() => {
-    const startTime = Date.now();
-    const interval = setInterval(() => {
-      const elapsed = Date.now() - startTime;
-      const hours = Math.floor(elapsed / 3600000);
-      const minutes = Math.floor((elapsed % 3600000) / 60000);
-      const seconds = Math.floor((elapsed % 60000) / 1000);
-      setSystemStats((prev) => ({
-        ...prev,
-        uptime: `${hours.toString().padStart(2, "0")}:${minutes
-          .toString()
-          .padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`,
-      }));
-    }, 1000);
-
-    return () => clearInterval(interval);
-  }, []);
-
-  // Alert management functions
-  const handleAlertLimitChange = (limit) => {
-    setAlertLimit(limit);
-  };
 
   const handleClearAlerts = () => {
+    dismissalRevision.current += 1;
     setLogs([]);
-    setSystemStats((prev) => ({
-      ...prev,
-      totalAlerts: 0,
-    }));
-    setStatus("NORMAL");
   };
 
   // Get filtered alerts based on current limit
@@ -636,7 +560,7 @@ function App() {
       <div className="container mx-auto p-6 space-y-6">
         {/* Header */}
         <div className="tech-bg-card rounded-lg p-6 border border-blue-500/20">
-          <div className="flex items-center justify-between mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center space-x-4">
               <div className="flex items-center space-x-2">
                 <Terminal className="h-8 w-8 text-blue-400" />
@@ -646,42 +570,6 @@ function App() {
               </div>
             </div>
             <ConnectionStatus status={connectionStatus} />
-          </div>
-
-          <div className="flex items-center justify-between">
-            <p className="text-muted-foreground">
-              Real-time monitoring and analysis of system health
-            </p>
-            <div className="flex items-center space-x-6 text-sm">
-              <div className="flex items-center space-x-2">
-                <Clock className="h-4 w-4 text-blue-400" />
-                <span className="font-mono">{systemStats.uptime}</span>
-              </div>
-              <div className="flex items-center space-x-2">
-                <TrendingUp className="h-4 w-4 text-green-400" />
-                <span>Active: {systemStats.activeConnections}</span>
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-4 flex items-center space-x-4">
-            <Badge
-              variant={status === "NORMAL" ? "success" : "destructive"}
-              className={`status-indicator ${
-                status === "NORMAL" ? "status-normal" : "status-anomaly"
-              }`}
-            >
-              {status === "NORMAL" ? (
-                <CheckCircle className="h-3 w-3 mr-1" />
-              ) : (
-                <AlertTriangle className="h-3 w-3 mr-1" />
-              )}
-              System Status: {status}
-            </Badge>
-            <Badge variant="outline">
-              <Zap className="h-3 w-3 mr-1" />
-              {systemStats.totalAlerts} Total Alerts
-            </Badge>
           </div>
         </div>
 
@@ -697,31 +585,36 @@ function App() {
             </div>
             <AlertFilter
               alertLimit={alertLimit}
-              onLimitChange={handleAlertLimitChange}
+              onLimitChange={setAlertLimit}
               totalAlerts={logs.length}
               onClearAlerts={handleClearAlerts}
             />
           </CardHeader>
           <CardContent>
+            {historyStatus === "unavailable" && (
+              <p role="status" className="mb-2 text-sm text-orange-400">
+                Alert history unavailable
+              </p>
+            )}
             {displayedAlerts.length > 0 ? (
               <div className="scroll-container scroll-fade-both">
                 <div className="scroll-content max-h-64 tech-scrollbar space-y-2">
                   {displayedAlerts.map((log) => (
                     <Alert
-                      key={log.id || log.timestamp}
+                      key={log.id}
                       variant="destructive"
                       className="alert-critical"
                     >
                       <AlertTriangle className="h-4 w-4" />
                       <AlertTitle className="text-sm">
                         {formatTimestamp(log.timestamp)}
+                        {log.kind === "rule" && " · Rule alert"}
+                        {log.kind === "model" && " · Model alert"}
+                        {typeof log.source === "string" && ` · Source: ${log.source}`}
+                        {typeof log.service === "string" && ` · Service: ${log.service}`}
                       </AlertTitle>
                       <AlertDescription className="text-xs">
-                        {log.message ||
-                          log.data ||
-                          (typeof log === "string"
-                            ? log
-                            : JSON.stringify(log).substring(0, 100))}
+                        {log.message}
                       </AlertDescription>
                     </Alert>
                   ))}
@@ -729,8 +622,9 @@ function App() {
               </div>
             ) : (
               <div className="text-center py-8 text-muted-foreground">
-                <CheckCircle className="h-8 w-8 mx-auto mb-2 text-green-400 opacity-50" />
-                <p>No alerts - System running normally</p>
+                <p>
+                  {historyStatus === "loading" ? "Loading alert history…" : "No alerts to display"}
+                </p>
               </div>
             )}
           </CardContent>

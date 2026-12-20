@@ -1,0 +1,14 @@
+# Repoint the disposable qualification services to a manually promoted Redis replica.
+services:
+  data-collector:
+    environment:
+      REDIS_HOST: redis-recovery
+  ai-service:
+    environment:
+      REDIS_HOST: redis-recovery
+  dashboard-bff:
+    environment:
+      REDIS_HOST: redis-recovery
+  prometheus-pilot:
+    environment:
+      REDIS_HOST: redis-recovery

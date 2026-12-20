@@ -3,7 +3,10 @@
  */
 
 const { AnomalyClient, AnomalyClientError, RequestTimer } = require('./anomaly-client');
+const { EventEmitter } = require('events');
 const nock = require('nock');
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
 
 describe('AnomalyClient', () => {
   let client;
@@ -63,8 +66,10 @@ describe('AnomalyClient', () => {
     });
 
     test('should handle health check failure', async () => {
+      jest.spyOn(client, '_sleep').mockResolvedValue();
       nock(baseUrl)
         .get('/health')
+        .times(3)
         .reply(500, { error: 'Redis connection failed' });
 
       await expect(client.healthCheck()).rejects.toThrow(AnomalyClientError);
@@ -247,6 +252,10 @@ describe('AnomalyClient', () => {
   });
 
   describe('Error Handling', () => {
+    beforeEach(() => {
+      jest.spyOn(client, '_sleep').mockResolvedValue();
+    });
+
     test('should handle network errors', async () => {
       nock(baseUrl)
         .get('/health')
@@ -255,12 +264,61 @@ describe('AnomalyClient', () => {
       await expect(client.healthCheck()).rejects.toThrow(AnomalyClientError);
     });
 
-    test('should handle HTTP errors', async () => {
-      nock(baseUrl)
+    test.each([400, 401, 403, 404, 409, 413, 422])('should preserve HTTP %i without retrying', async (statusCode) => {
+      const request = nock(baseUrl)
         .get('/health')
-        .reply(404, 'Not found');
+        .reply(statusCode, { error: 'Request rejected' });
+
+      await expect(client.healthCheck()).rejects.toMatchObject({
+        name: 'AnomalyClientError', message: 'Request rejected', statusCode
+      });
+      expect(request.isDone()).toBe(true);
+      expect(client._sleep).not.toHaveBeenCalled();
+    });
+
+    test('should preserve the final transient HTTP status', async () => {
+      const request = nock(baseUrl).get('/health').times(3).reply(503, { error: 'Pending' });
+
+      await expect(client.healthCheck()).rejects.toMatchObject({
+        message: 'Request failed after 3 attempts: Pending', statusCode: 503
+      });
+      expect(request.isDone()).toBe(true);
+    });
+
+    test('should not retry an invalid success response', async () => {
+      nock(baseUrl).get('/health').reply(200, 'invalid JSON');
 
       await expect(client.healthCheck()).rejects.toThrow(AnomalyClientError);
+      expect(client._sleep).not.toHaveBeenCalled();
+    });
+
+    test('should reuse the POST key and payload through retries and generate a new key for another call', async () => {
+      const keys = [];
+      const bodies = [];
+      const request = nock(baseUrl)
+        .post('/api/metrics')
+        .replyWithError('Connection reset')
+        .post('/api/metrics')
+        .reply(429, { error: 'Rate limited' })
+        .post('/api/metrics')
+        .reply(200, { status: 'success' })
+        .post('/api/metrics')
+        .reply(200, { status: 'success' });
+      request.on('request', (req, _, body) => {
+        keys.push(String(req.getHeader('idempotency-key')));
+        bodies.push(body);
+      });
+      const metric = { service: 'test-service', endpoint: 'GET:/test', metrics: {} };
+
+      await client.sendMetric(metric);
+      await client.sendMetric(metric);
+
+      expect(request.isDone()).toBe(true);
+      expect(keys[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      expect(keys[1]).toBe(keys[0]);
+      expect(keys[2]).toBe(keys[0]);
+      expect(keys[3]).not.toBe(keys[0]);
+      expect(bodies.slice(0, 3)).toEqual([bodies[0], bodies[0], bodies[0]]);
     });
 
     test('should retry on failure', async () => {
@@ -291,10 +349,14 @@ describe('AnomalyClient', () => {
       expect(typeof middleware).toBe('function');
     });
 
-    test('should track successful requests', (done) => {
-      // Mock sendMetric to verify it's called
-      const originalSendMetric = client.sendMetric;
-      client.sendMetric = jest.fn().mockResolvedValue({ status: 'success' });
+    test.each([
+      ['1024', 1024],
+      [undefined, 0],
+      ['-1', 0],
+      ['invalid', 0],
+    ])('should track a JSON response once and normalize content-length %s', async (header, expectedSize) => {
+      let finishSend;
+      client.sendMetric = jest.fn(() => new Promise(resolve => { finishSend = resolve; }));
 
       const middleware = client.expressMiddleware('test-service');
       
@@ -305,34 +367,42 @@ describe('AnomalyClient', () => {
         route: { path: '/api/users' },
         get: jest.fn()
       };
-      const res = {
+      const res = Object.assign(new EventEmitter(), {
         statusCode: 200,
-        get: jest.fn().mockReturnValue('1024'),
-        send: jest.fn(function(body) {
-          // Verify sendMetric was called
-          setTimeout(() => {
-            expect(client.sendMetric).toHaveBeenCalled();
-            const callArgs = client.sendMetric.mock.calls[0][0];
-            expect(callArgs.service).toBe('test-service');
-            expect(callArgs.endpoint).toBe('GET:/api/users');
-            expect(callArgs.metrics.status_code).toBe(200);
-            expect(callArgs.metrics.response_time).toBeGreaterThan(0);
-            
-            // Restore original method
-            client.sendMetric = originalSendMetric;
-            done();
-          }, 10);
-          return this;
+        get: jest.fn(),
+        send: jest.fn(() => {
+          res.get.mockReturnValue(header);
+          res.emit('finish');
+          return res;
         }),
-        json: jest.fn()
-      };
+        json: jest.fn(body => res.send(JSON.stringify(body)))
+      });
       const next = jest.fn();
 
-      middleware(req, res, next);
-      expect(next).toHaveBeenCalled();
-      
-      // Simulate response
-      res.send('{"data": "test"}');
+      const clock = jest.spyOn(Date, 'now')
+        .mockReturnValueOnce(1000)
+        .mockReturnValueOnce(1010);
+      try {
+        middleware(req, res, next);
+        expect(next).toHaveBeenCalled();
+        expect(client.sendMetric).not.toHaveBeenCalled();
+        res.statusCode = 201;
+        expect(res.json({ data: 'test' })).toBe(res);
+        res.emit('finish');
+        expect(client.sendMetric).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+
+      await tick();
+      expect(client.sendMetric).toHaveBeenCalledTimes(1);
+      const [metric] = client.sendMetric.mock.calls[0];
+      expect(metric.service).toBe('test-service');
+      expect(metric.endpoint).toBe('GET:/api/users');
+      expect(metric.metrics.status_code).toBe(201);
+      expect(metric.metrics.response_time).toBe(10);
+      expect(metric.metrics.payload_size).toBe(expectedSize);
+      finishSend();
     });
 
     test('should handle middleware options', () => {
@@ -358,9 +428,9 @@ describe('AnomalyClient', () => {
       expect(typeof middleware).toBe('function');
     });
 
-    test('should track Koa requests', async () => {
-      // Mock sendMetric
-      client.sendMetric = jest.fn().mockResolvedValue({ status: 'success' });
+    test('should preserve the application error and track the status Koa sends', async () => {
+      let finishSend;
+      client.sendMetric = jest.fn(() => new Promise(resolve => { finishSend = resolve; }));
 
       const middleware = client.koaMiddleware('test-service');
       
@@ -368,20 +438,51 @@ describe('AnomalyClient', () => {
       const ctx = {
         method: 'GET',
         path: '/api/users',
-        status: 200,
-        length: 1024
+        res: Object.assign(new EventEmitter(), {
+          statusCode: 404,
+          getHeader: jest.fn().mockReturnValue('1024')
+        })
       };
-      const next = jest.fn().mockResolvedValue();
+      const error = new Error('Route failed');
+      const next = jest.fn().mockRejectedValue(error);
 
-      await middleware(ctx, next);
+      await expect(middleware(ctx, next)).rejects.toBe(error);
 
-      expect(next).toHaveBeenCalled();
-      expect(client.sendMetric).toHaveBeenCalled();
-      
+      ctx.res.statusCode = 503;
+      ctx.res.emit('finish');
+      expect(client.sendMetric).not.toHaveBeenCalled();
+      await tick();
+      expect(client.sendMetric).toHaveBeenCalledTimes(1);
       const callArgs = client.sendMetric.mock.calls[0][0];
       expect(callArgs.service).toBe('test-service');
       expect(callArgs.endpoint).toBe('GET:/api/users');
-      expect(callArgs.metrics.status_code).toBe(200);
+      expect(callArgs.metrics).toMatchObject({ status_code: 503, payload_size: 1024 });
+      finishSend();
+    });
+
+    test('should cap scheduled and in-flight metrics while allowing new work after delivery', async () => {
+      let finishSends;
+      const delivery = new Promise(resolve => { finishSends = resolve; });
+      client.sendMetric = jest.fn().mockReturnValue(delivery);
+      const middleware = client.koaMiddleware('test-service');
+      const complete = async (id) => {
+        const ctx = {
+          method: 'GET',
+          path: `/requests/${id}`,
+          res: Object.assign(new EventEmitter(), { statusCode: 200, getHeader: () => 0 })
+        };
+        await middleware(ctx, async () => {});
+        ctx.res.emit('finish');
+      };
+
+      await Promise.all(Array.from({ length: 40 }, (_, id) => complete(id)));
+      await tick();
+      expect(client.sendMetric).toHaveBeenCalledTimes(32);
+      expect(client.sendMetric.mock.calls[31][0].endpoint).toBe('GET:/requests/31');
+      finishSends();
+      await complete(40);
+      await tick();
+      expect(client.sendMetric).toHaveBeenCalledTimes(33);
     });
   });
 });
@@ -434,31 +535,25 @@ describe('Integration Tests', () => {
   let client;
 
   beforeEach(() => {
-    client = new AnomalyClient('http://localhost:4000', null, { timeout: 5000 });
+    const url = process.env.ANOMALY_COLLECTOR_URL;
+    if (!url) {
+      throw new Error('Set ANOMALY_COLLECTOR_URL to the enhanced collector base URL');
+    }
+    client = new AnomalyClient(url, process.env.ANOMALY_API_KEY, {
+      timeout: 5000,
+      retries: 1
+    });
   });
 
-  test('should connect to running data collector', async () => {
-    try {
-      const result = await client.healthCheck();
-      expect(result).toHaveProperty('status');
-    } catch (error) {
-      // Skip if service not running
-      console.log('Data collector not running, skipping integration test');
-    }
+  test('should connect to a healthy enhanced collector', async () => {
+    await expect(client.healthCheck()).resolves.toMatchObject({ status: 'healthy' });
   }, 10000);
 
-  test('should send metric to running service', async () => {
-    try {
-      const result = await client.sendMetric({
-        service: 'test-integration',
-        endpoint: 'GET:/api/test',
-        metrics: { response_time: 100, status_code: 200 }
-      });
-      
-      expect(result).toBeDefined();
-    } catch (error) {
-      // Skip if service not running
-      console.log('Data collector not running, skipping integration test');
-    }
+  test('should ingest an application metric', async () => {
+    await expect(client.sendMetric({
+      service: 'test-integration',
+      endpoint: 'GET:/api/test',
+      metrics: { response_time: 100, status_code: 200 }
+    })).resolves.toMatchObject({ status: 'success' });
   }, 10000);
 });

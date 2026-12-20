@@ -1,4 +1,4 @@
-# RedisGears Python script to aggregate metrics periodically
+# One-off RedisGears fingerprint demo.
 
 from redisgears import executeCommand as redis_cmd
 from redisgears import log as log
@@ -45,10 +45,7 @@ def build_fingerprint() -> List[float]:
 
 def write_to_stream(vec: List[float]) -> None:
     data = "[" + ",".join([str(round(x, 6)) for x in vec]) + "]"
-    try:
-        redis_cmd("XADD", "system-fingerprints", "*", "data", data)
-    except Exception as e:
-        log(f"XADD failed: {e}")
+    redis_cmd("XADD", "gears-demo-fingerprints", "MAXLEN", "100", "*", "data", data)
 
 
 def aggregate_tick():
@@ -57,18 +54,4 @@ def aggregate_tick():
     log("Aggregation completed")
 
 
-def main():
-    # Initialize sketches if they don't exist
-    try:
-        redis_cmd("CMS.INITBYDIM", "endpoint-frequency", 100000, 10)
-        redis_cmd("CMS.INITBYDIM", "status-codes", 100000, 10)
-        log("Initialized Count-Min Sketches")
-    except Exception as e:
-        log(f"Failed to initialize sketches: {e}")
-
-    # Run one aggregation cycle
-    aggregate_tick()
-    log("Script execution completed")
-
-
-main()
+aggregate_tick()

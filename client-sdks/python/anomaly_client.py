@@ -26,8 +26,10 @@ Usage:
 import json
 import time
 import requests
+from collections import deque
+from threading import Lock, Thread, local
 from typing import Dict, List, Optional, Union, Any
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 
 
@@ -52,20 +54,30 @@ class AnomalyClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
-        self.session = requests.Session()
-
-        if api_key:
-            self.session.headers.update({"Authorization": f"Bearer {api_key}"})
-
-        self.session.headers.update(
-            {
-                "Content-Type": "application/json",
-                "User-Agent": "AnomalyClient-Python/1.0",
-            }
-        )
+        self._sessions = local()
 
         # Setup logging
         self.logger = logging.getLogger("AnomalyClient")
+
+    @property
+    def session(self):
+        # The application threads and middleware sender each own their session.
+        if not hasattr(self._sessions, "session"):
+            session = requests.Session()
+            if self.api_key:
+                session.headers["Authorization"] = f"Bearer {self.api_key}"
+            session.headers.update(
+                {
+                    "Content-Type": "application/json",
+                    "User-Agent": "AnomalyClient-Python/1.0",
+                }
+            )
+            self._sessions.session = session
+        return self._sessions.session
+
+    @session.setter
+    def session(self, session):
+        self._sessions.session = session
 
     def _make_request(
         self, method: str, endpoint: str, data: Optional[Dict] = None
@@ -225,9 +237,14 @@ class AnomalyClient:
 class AnomalyMiddleware:
     """Middleware helper for automatic metric collection"""
 
+    MAX_PENDING_METRICS = 32
+
     def __init__(self, client: AnomalyClient, service_name: str):
         self.client = client
         self.service_name = service_name
+        self._pending = deque()
+        self._lock = Lock()
+        self._sending = False
 
     def track_request(
         self,
@@ -243,17 +260,40 @@ class AnomalyMiddleware:
         if extra_metrics:
             metrics.update(extra_metrics)
 
-        try:
-            self.client.send_metric(
+        with self._lock:
+            if len(self._pending) >= self.MAX_PENDING_METRICS:
+                return
+            self._pending.append(
                 {
                     "service": self.service_name,
                     "endpoint": f"{method}:{path}",
                     "metrics": metrics,
+                    "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 }
             )
-        except AnomalyClientError as e:
-            # Don't let anomaly detection break the application
-            logging.warning(f"Failed to send metrics: {e}")
+            if self._sending:
+                return
+            self._sending = True
+
+        try:
+            Thread(target=self._send_pending, daemon=True).start()
+        except RuntimeError:
+            with self._lock:
+                self._sending = False
+                self._pending.clear()
+            logging.warning("Could not start the telemetry sender")
+
+    def _send_pending(self):
+        while True:
+            with self._lock:
+                if not self._pending:
+                    self._sending = False
+                    return
+                metric = self._pending.popleft()
+            try:
+                self.client.send_metric(metric)
+            except Exception as error:
+                logging.warning("Failed to send metrics: %s", error)
 
 
 # Context manager for automatic timing
