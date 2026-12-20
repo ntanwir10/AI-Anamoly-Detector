@@ -1,6 +1,6 @@
 # Deployment check
 
-Answers one question after a deploy: **did errors go up?** It compares the share of 5xx and 4xx responses before and after, and needs no Redis, dashboard or training. It is one Python file with no dependencies. It needs Python 3.8 or later and is tested on 3.9 and 3.13. An older Python stops with exit code 1, which looks like a failed deploy.
+Answers one question after a deploy: **did errors go up?** It compares the share of 5xx and 4xx responses before and after, and needs no Redis, dashboard or training. It is one Python file with no dependencies. It needs Python 3.8 or later and is tested on 3.9, 3.13 and 3.14. An older Python stops with exit code 1, which looks like a failed deploy.
 
 ```bash
 python3 deploy-check/anomaly_check.py --before 1000/100000 --after 45/900

@@ -96,7 +96,7 @@ class CommandTests(unittest.TestCase):
             ((), 3, "give --prometheus"),
             (("--before", "1/10"), 3, "give --prometheus"),
             (("--before", "1/10", "--after", "11/10"), 3, "not errors/requests"),
-            (("--before", "1/10", "--after", "-1/10"), 3, "expected one argument"),
+            (("--before", "1/10", "--after", "-1/10"), 3, "ERROR"),
             (("--before", "1/10", "--after", "1/10", "--min-requests", "0"), 3, "at least 1"),
             (("--before", "1/10", "--after", "1/10", "--min-requests", "x"), 3, "invalid int"),
             (("--before", "1/10", "--after", "1/10", "--listen", "127.0.0.1:0"), 3, "needs --prometheus"),
