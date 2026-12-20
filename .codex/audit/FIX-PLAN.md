@@ -19,7 +19,7 @@ The [baseline audit](PROJECT-AUDIT.md) records findings and issue IDs. The selec
 2. For a real provider pilot, obtain the approved endpoint, scoped job, authentication, CA trust, allowed data, and operator. Verify metric labels and counter behavior under real resets, series churn, source failures, and representative traffic without carrying fixture credentials forward.
 3. Establish baseline quality with labelled representative traffic. Track false positives, missed incidents and the full collection-to-display path. Add latency only through a versioned fingerprint with measured latency coverage and a separate labelled baseline.
 4. For shared or production rollout, set approved DNS, certificate renewal, ingress access controls, credential rotation, audit/alert ownership, and monitoring. Measure realistic capacity, SLOs, retention and recovery point/time objectives. Rehearse restore and rollback on the target data shape.
-5. If a distributed deployment is needed, choose and verify a Redis topology, primary fencing and failover, checkpoint ownership, restore, network policies and representative failure modes. Kubernetes remains an experimental template.
+5. If a distributed deployment is needed, choose and verify a Redis topology, primary fencing and failover, checkpoint ownership, restore, network policies and representative failure modes. The untested Kubernetes template was removed on December 20, 2026.
 
 ## External qualification plan
 

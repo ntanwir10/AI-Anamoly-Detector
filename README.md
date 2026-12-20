@@ -1,6 +1,6 @@
 # AI-Driven Distributed System Anomaly Detection
 
-A Redis-backed anomaly detection demo for HTTP services. RedisBloom sketches summarize request traffic, Redis Streams retain fingerprints and alerts, and a Python detector evaluates measured windows with an Isolation Forest and an explicit failure-rate rule. A React dashboard shows detector state, traffic, and retained and live alerts.
+A Redis-backed anomaly detection demo for HTTP services. RedisBloom sketches summarize request traffic, Redis Streams retain fingerprints and alerts, and a Python detector evaluates measured windows with an Isolation Forest and explicit error-rate rules. A React dashboard shows detector state, traffic, and retained and live alerts.
 
 Built for the **Beyond the Cache** prompt. [Redis AI Challenge](https://dev.to/challenges/redis-2025-07-23)
 

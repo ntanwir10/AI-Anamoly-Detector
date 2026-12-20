@@ -37,6 +37,7 @@ services:
     build: ../aggregator
     environment:
       REDIS_HOST: redis-stack
+      INTERVAL_SECONDS: ${INTERVAL_SECONDS:-5}
     depends_on:
       data-collector:
         condition: service_healthy
@@ -47,7 +48,7 @@ services:
     build: ../ai-service
     environment:
       REDIS_HOST: redis-stack
-      TRAINING_TARGET: ${TRAINING_TARGET:-8}
+      TRAINING_TARGET: ${TRAINING_TARGET:-60}
     depends_on:
       redis-stack:
         condition: service_healthy

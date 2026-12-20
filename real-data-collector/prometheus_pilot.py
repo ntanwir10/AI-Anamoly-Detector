@@ -158,6 +158,8 @@ def publish_window(client, previous, current):
         route = labels.get("route", labels.get("path"))
         endpoint = f"{labels.get('method')}:{route}"
         status = labels.get("status", labels.get("code"))
+        if status and status[0] in "45" and status not in status_counts:
+            status = status[0] + "00"  # Other error codes, and labels such as 5xx.
         if endpoint in endpoint_counts:
             endpoint_counts[endpoint] += delta
         if status in status_counts:

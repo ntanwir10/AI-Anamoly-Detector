@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import statistics
 import time
 
 import redis
@@ -20,7 +21,16 @@ READ_BLOCK_MS = 10_000
 STATUS_TTL_SECONDS = 30
 SCHEMA_VERSION = "1"
 FEATURE_COUNT = 20
-FAILURE_FEATURES = slice(15, 19)  # HTTP 500, 502, 503 and upstream transport failure (599).
+CLIENT_ERROR_FEATURES = slice(9, 15)  # HTTP 4xx.
+FAILURE_FEATURES = slice(15, 19)  # HTTP 5xx and upstream transport failure (599).
+MIN_ERRORS = 5
+WARM_UP_FAILURES = (0.1, 0.0)  # With no baseline yet, assume at most 10% server errors is normal.
+ALERTS = {
+    "outage": ("rule", "Server errors: at least half of requests are failing."),
+    "server": ("rule", "Server errors are well above normal."),
+    "client": ("rule", "Client errors are well above normal."),
+    "traffic": ("model", "Traffic pattern is unlike recent traffic."),
+}
 MAX_REDIS_INTEGER = 2**63 - 1
 
 
@@ -50,8 +60,24 @@ def parse_vector(fields):
         return None
 
 
-def failure_rate(vector):
-    return min(1.0, sum(vector[FAILURE_FEATURES]))
+def error_share(vector, features):
+    return min(1.0, sum(vector[features]))
+
+
+def learn_errors(training):
+    """Usual share of server and of client errors, and how much each varies between windows."""
+    shares = (
+        [error_share(vector, features) for vector in training]
+        for features in (FAILURE_FEATURES, CLIENT_ERROR_FEATURES)
+    )
+    return [(statistics.median(values), statistics.pstdev(values)) for values in shares]
+
+
+def elevated(share, samples, usual):
+    normal, spread = usual
+    normal = max(normal, 0.01)
+    margin = max(4 * math.sqrt(normal * (1 - normal) / samples), 4 * spread, 0.02)
+    return round(share * samples) >= MIN_ERRORS and share > normal + margin
 
 
 def fit_model(training_vectors):
@@ -60,24 +86,39 @@ def fit_model(training_vectors):
     return model, cutoff
 
 
-def alert_kind(fitted_model, vector):
-    # A constant clean baseline cannot teach IsolationForest a split on failures.
-    if failure_rate(vector) >= 0.5:
-        return "rule"
+def unusual(vector, samples, usual_errors, fitted_model):
+    """Name what stands out in one window, if anything."""
+    failures = error_share(vector, FAILURE_FEATURES)
+    if failures >= 0.5:
+        return "outage"
+    if elevated(failures, samples, usual_errors[0] if usual_errors else WARM_UP_FAILURES):
+        return "server"
+    if fitted_model is None:
+        return None
+    if elevated(error_share(vector, CLIENT_ERROR_FEATURES), samples, usual_errors[1]):
+        return "client"
     model, cutoff = fitted_model
     score = model.score_samples([vector])[0]
     if score < cutoff and not math.isclose(score, cutoff, abs_tol=1e-9):
-        return "model"
+        return "traffic"
+    return None
 
 
 def consume(r: redis.Redis, training_target: int):
     state = r.hgetall(STATE_KEY)
     last_id = state.get("cursor", "0-0")
-    training = json.loads(state.get("training", "[]"))
-    model = fit_model(training) if len(training) >= training_target else None
+    training = json.loads(state.get("training", "[]"))[-training_target:]
+    usual_errors = model = None
+    if len(training) == training_target:
+        # Checkpoints from before error baselines were stored learn one from their training windows.
+        saved = state.get("usual_errors")
+        usual_errors = json.loads(saved) if saved else learn_errors(training)
+        model = fit_model(training)
+    recent = []  # Accepted windows since the last baseline update.
+    failed_requests = streak = 0
     last_window = state.get("last_window")
     status = {
-        "cleanWindows": min(len(training), training_target),
+        "cleanWindows": len(training),
         "targetWindows": training_target,
         "lastWindow": json.loads(last_window) if last_window else None,
     }
@@ -101,18 +142,23 @@ def consume(r: redis.Redis, training_target: int):
                     "endMs": int(fields["window_end_ms"]),
                 }
                 state_update["last_window"] = json.dumps(status["lastWindow"])
-                if model is None and failure_rate(vector) == 0:
-                    training.append(vector)
-                    state_update["training"] = json.dumps(training)
-                    status["cleanWindows"] = len(training)
-                    if len(training) >= training_target:
-                        model = fit_model(training)
-                        print("AI service entered detection mode.")
-                elif model is not None and (kind := alert_kind(model, vector)):
+                samples = int(fields["sample_count"])
+                cause = unusual(vector, samples, usual_errors, model)
+                if cause == "outage":
+                    # One failed request on a quiet service is not an outage. Add up consecutive windows.
+                    failed_requests += round(error_share(vector, FAILURE_FEATURES) * samples)
+                    alert = failed_requests >= MIN_ERRORS
+                    streak = streak + 1 if alert else 0
+                else:
+                    failed_requests = 0
+                    alert = cause is not None and streak > 0
+                    streak = streak + 1 if cause else 0
+                if alert:
+                    kind, message = ALERTS[cause]
                     pipe.xadd(
                         ALERT_STREAM,
                         {
-                            "message": "Anomaly detected in a traffic window.",
+                            "message": message,
                             "severity": "high",
                             "kind": kind,
                             "source": "model",
@@ -121,6 +167,29 @@ def consume(r: redis.Redis, training_target: int):
                         maxlen=100,
                         approximate=False,
                     )
+                # Follow traffic and client errors as they change, but keep the first server error
+                # baseline. Otherwise a slowly failing service would become the new normal.
+                if cause in (None, "client", "traffic"):
+                    if usual_errors is None:
+                        training = [*training, vector]
+                        updated = True
+                        if len(training) == training_target:
+                            usual_errors = learn_errors(training)
+                            model = fit_model(training)
+                            print("AI service entered detection mode.")
+                    else:
+                        recent = [*recent, vector][-training_target:]
+                        # A new pattern must last a full batch before it counts as normal.
+                        updated = len(recent) == training_target and not 0 < streak < training_target
+                        if updated:
+                            training, recent = recent, []
+                            usual_errors = [usual_errors[0], learn_errors(training)[1]]
+                            model = fit_model(training)
+                    if updated:
+                        status["cleanWindows"] = len(training)
+                        state_update["training"] = json.dumps(training)
+                        if usual_errors is not None:
+                            state_update["usual_errors"] = json.dumps(usual_errors)
             pipe.hset(STATE_KEY, mapping=state_update)
             pipe.set(STATUS_KEY, json.dumps(status), ex=STATUS_TTL_SECONDS)
             pipe.execute()
