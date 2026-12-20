@@ -116,13 +116,13 @@ Measured by running the shipped code, not a prototype. Windows are 5 seconds, 60
 - **One alert per window.** A long outage fills the 100-alert history in about 8 minutes.
 - **No latency, per-service detection or alert delivery** (Slack, email). Not built, and not part of this plan.
 
-## Decision for the owner
+## Owner's decision
 
-**R5, the Kubernetes file.** It would expose the collector without a key as written. Delete it unless you plan to deploy there. Left alone until you decide.
+**R5, the Kubernetes file: deleted** on December 20, 2026. As written, it would have exposed the collector without a key, and it was never tested on a cluster. Git history keeps it.
 
 ## Results
 
-All steps are done except the Kubernetes decision (R5).
+All steps are done, and so is R5.
 
 ### Against the targets
 

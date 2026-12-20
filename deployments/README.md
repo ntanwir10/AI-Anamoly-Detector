@@ -30,7 +30,7 @@ Ingress limits SDK writes to 30 requests per second per peer IP with a burst of 
 
 The deployment starts no synthetic traffic. The detector reports outages from the first window. For partial failures and unusual traffic it first learns what is normal, from 60 observed windows by default, about 5 minutes of traffic. Set `TRAINING_TARGET` to change that, with at least four. Fewer windows means more false alerts. For a quiet service, raise `INTERVAL_SECONDS` from 5 so that each window holds at least 20 requests. Its fixed endpoint and status buckets represent a limited model contract. See the [detection rules](../docs/ARCHITECTURE.md#fingerprints-and-detection). Keep only one detector writer for a given checkpoint.
 
-The deployment uses [Redis](https://hub.docker.com/_/redis), [Nginx](https://hub.docker.com/_/nginx), and [Gunicorn](https://pypi.org/project/gunicorn/27.0.1/). Kubernetes lives separately as an experimental template.
+The deployment uses [Redis](https://hub.docker.com/_/redis), [Nginx](https://hub.docker.com/_/nginx), and [Gunicorn](https://pypi.org/project/gunicorn/27.0.1/).
 
 ### Learn the baseline again
 
