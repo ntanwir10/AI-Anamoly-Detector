@@ -109,7 +109,7 @@ Measured by running the shipped code, not a prototype. Windows are 5 seconds, 60
 ## Known limits, not fixed here
 
 - **Lasting rise in server errors.** It keeps alerting until someone [accepts the new level](../../deployments/README.md#learn-the-baseline-again). In simulation, 1% rising to 3% for good gave about 2,000 alerts over the rest of the day, and rising to 6% gave about 8,300.
-- **Quiet services with partial failures.** At 5 requests per window, a 20% failure is caught within 10 minutes in 60% of runs, and a 10% failure in 15%. At 10 per window: 95% and 12%. At 30 per window: 100% and 98%. Longer windows help (`INTERVAL_SECONDS`). Outages are not affected.
+- **Quiet services with partial failures.** At 5 requests per window, a 20% failure is caught within 10 minutes in 72% of runs, and a 10% failure in 10%. At 10 per window: 88% and 25%. At 30 per window: 100% and 98%. Longer windows help (`INTERVAL_SECONDS`). Outages are not affected.
 - **Traffic surges.** No version tested detects a 10 times rise. The Isolation Forest treats values beyond its training range like the edge of the range.
 - **Errors that are already there during warm-up.** A service failing 20% from the start is learned as normal. The deployment guide shows how to make it learn again.
 - **Error bursts lasting many windows** still cause a few hundred false alerts a day in simulation.
@@ -126,30 +126,30 @@ All steps are done, and so is R5.
 
 ### Against the targets
 
-Simulated with the shipped `consume()` code, 60 training windows. Two full days per traffic pattern, 40 runs per incident.
+Simulated with the shipped `consume()` code, 60 training windows. Two full days per traffic pattern, 40 runs per incident, each starting at a random time.
 
 | Measure | Target | Result |
 | --- | --- | --- |
 | Total outage, 50 requests per window | First window | First window, 40 of 40 |
 | Total outage during warm-up | First window | First window, 40 of 40 |
 | Total outage, about 1 request per window | 5 failed requests | At most 5 windows |
-| 20% failing | Within 3 windows in 95% of runs | 95%, worst case 4 windows |
+| 20% failing | Within 3 windows in 95% of runs | 98%, worst case 5 windows |
 | 30% failing | Same | 100% |
-| 10% failing | Within a minute in 90% of runs | 98% |
-| False alerts a day, steady traffic | 20 or fewer | 0 to 9 |
-| False alerts a day, day and night with shifting routes | 40 or fewer | 5 to 10 |
+| 10% failing | Within a minute in 90% of runs | 100% |
+| False alerts a day, steady traffic | 20 or fewer | 0 to 8 |
+| False alerts a day, day and night with shifting routes | 40 or fewer | 5 to 8 |
 | Steady 1% to 5% errors | Warm-up under 6 minutes | 5.4 minutes or less |
-| Redis data loss | 15 seconds, no restart | 1.3 seconds under live traffic. A write in that gap gets a 503 and can be retried |
+| Redis data loss | 15 seconds, no restart | 0.8 seconds under live traffic. A write in that gap gets a 503 and can be retried |
 | Dashboard image | No `node_modules`, not root | Met. 650 MB down to 103 MB |
 
 Patterns without a target:
 
 | Pattern | False alerts a day |
 | --- | --- |
-| Share of 404s drifting from 5% to 15% over the day | 3 to 10 |
-| Service with bursty errors | 19 and 29 |
-| Traffic drops to a fifth for good | 14 and 44 |
-| Error bursts lasting many windows | 504 and 601 |
+| Share of 404s drifting from 5% to 15% over the day | 7 and 9 |
+| Service with bursty errors | 18 and 19 |
+| Traffic drops to a fifth for good | 11 and 17 |
+| Error bursts lasting many windows | 501 and 605 |
 | Server errors rising for good, from 1% to 3% | About 2,000. See known limits |
 
 Failures creeping from 0 to 40% over 30 minutes were caught in 20 of 20 runs, at about 7% failing. All traffic moving to one route was caught in 2 windows, and a drop to a tenth within a minute. A 10 times surge was never caught.
@@ -157,15 +157,16 @@ Failures creeping from 0 to 40% over 30 minutes were caught in 20 of 20 runs, at
 ### What testing caught along the way
 
 - The first version learned from each odd window at once, so the next one looked normal and unusual traffic was never confirmed. The model now refits in batches.
-- The new client error rule used a fixed baseline, so a normal daily drift in 404s raised about 9,000 false alerts a day. Its baseline now follows recent traffic: 3 to 11 a day.
+- Automated review on PR #2 found that a flood of 404s or a traffic change could go unreported if it began just as a batch ended. Fewer alerts were raised the closer it began to that point, and a detector restart could hide it too. Earlier simulations missed this because every incident began right after warm-up. Now a new pattern must last a full batch before it is learned, and simulated incidents begin at random times. Server error alerts were not affected.
+- The new client error rule used a fixed baseline, so a normal daily drift in 404s raised about 9,000 false alerts a day. Its baseline now follows recent traffic: 6 to 12 a day.
 - The new dashboard server let browsers keep an old page after an upgrade. It now sends `Cache-Control: no-cache`.
 - The first draft of the "learn again" instructions would have relearned the same bad windows. The documented command now keeps the detector's place in the stream.
 
 ### Checks run
 
 - All CI jobs and the Compose smoke test, with the new data-loss step.
-- The HTTPS drill: 7 of 7 incident windows caught, 0 false alerts in 7 clean ones, 300 of 300 writes stored, Redis failover in 21 seconds.
-- 22 deliberate breaks of the new rules. A unit test caught each one.
+- The HTTPS drill: 7 of 7 incident windows caught, 0 false alerts in 7 clean ones, 300 of 300 writes stored, Redis failover in 17 seconds.
+- 23 deliberate breaks of the new rules. A unit test caught each one.
 - Live scenarios on the HTTPS stack, 12 training windows: 18 of 18 passed. They cover a 504 outage from the first second, steady errors, 25% failures, recovery, a 422 flood, a detector restart, relearning, full Redis data loss, access control and the dashboard.
 - The dashboard in a browser during a 30% failure: alert within 8 seconds, reason shown, no console errors.
 

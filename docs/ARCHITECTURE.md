@@ -58,13 +58,13 @@ The detector validates the vector, window bounds, and rate, then checks each win
 
 "Well above normal" means at least 5 such errors, and a share above the usual one by the largest of 4 standard errors, 4 times its usual variation between windows, or 2 percentage points. During warm-up, the detector assumes that up to 10% server errors can be normal.
 
-`TRAINING_TARGET` sets the number of warm-up windows, clamped to 4–600. Demo Compose defaults to 4 and single-host Compose to 60, which is 5 minutes. Windows with unusual server errors are never learned from. The usual server error share is learned once, during warm-up, so a service that fails slowly does not become the new normal. The usual client error share and the traffic model are updated after every `TRAINING_TARGET` accepted windows, so they follow daily and permanent changes.
+`TRAINING_TARGET` sets the number of warm-up windows, clamped to 4–600. Demo Compose defaults to 4 and single-host Compose to 60, which is 5 minutes. Windows with unusual server errors are never learned from. The usual server error share is learned once, during warm-up, so a service that fails slowly does not become the new normal. The usual client error share and the traffic model are updated after every `TRAINING_TARGET` accepted windows, so they follow daily and permanent changes. A new pattern must last that long before it counts as normal. Until then it keeps alerting, about 5 minutes with the single-host default.
 
 Known limits:
 
 - A traffic surge alone does not alert. Neither does a change of route or volume if the service only ever used one route during training.
 - Server errors already present during warm-up are learned as normal. A lasting rise in server errors keeps alerting. In both cases, [learn the baseline again](../deployments/README.md#learn-the-baseline-again) once the new level is accepted.
-- Quiet services see partial failures late. With 5 requests per window, a 20% failure was caught within 10 minutes in 60% of simulated runs, against 100% within a minute at 30 requests per window. Aim for at least 20 requests per window by raising `INTERVAL_SECONDS`. Outages are not affected.
+- Quiet services see partial failures late. With 5 requests per window, a 20% failure was caught within 10 minutes in 72% of simulated runs, against 100% within a minute at 30 requests per window. Aim for at least 20 requests per window by raising `INTERVAL_SECONDS`. Outages are not affected.
 
 Keep one writer per checkpoint. Latency and custom numeric fields are available for inspection outside version 1 scoring.
 

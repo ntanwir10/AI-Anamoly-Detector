@@ -114,8 +114,8 @@ def consume(r: redis.Redis, training_target: int):
         saved = state.get("usual_errors")
         usual_errors = json.loads(saved) if saved else learn_errors(training)
         model = fit_model(training)
-    learned = failed_requests = 0
-    unconfirmed = False
+    recent = []  # Accepted windows since the last baseline update.
+    failed_requests = streak = 0
     last_window = state.get("last_window")
     status = {
         "cleanWindows": len(training),
@@ -147,11 +147,12 @@ def consume(r: redis.Redis, training_target: int):
                 if cause == "outage":
                     # One failed request on a quiet service is not an outage. Add up consecutive windows.
                     failed_requests += round(error_share(vector, FAILURE_FEATURES) * samples)
-                    alert = unconfirmed = failed_requests >= MIN_ERRORS
+                    alert = failed_requests >= MIN_ERRORS
+                    streak = streak + 1 if alert else 0
                 else:
                     failed_requests = 0
-                    alert = cause is not None and unconfirmed
-                    unconfirmed = cause is not None
+                    alert = cause is not None and streak > 0
+                    streak = streak + 1 if cause else 0
                 if alert:
                     kind, message = ALERTS[cause]
                     pipe.xadd(
@@ -166,23 +167,29 @@ def consume(r: redis.Redis, training_target: int):
                         maxlen=100,
                         approximate=False,
                     )
+                # Follow traffic and client errors as they change, but keep the first server error
+                # baseline. Otherwise a slowly failing service would become the new normal.
                 if cause in (None, "client", "traffic"):
-                    # Follow traffic and client errors as they change, but keep the first server error
-                    # baseline. Otherwise a slowly failing service would become the new normal.
-                    training = [*training, vector][-training_target:]
-                    state_update["training"] = json.dumps(training)
-                    status["cleanWindows"] = len(training)
-                    learned += 1
-                    if len(training) == training_target and usual_errors is None:
-                        usual_errors = learn_errors(training)
-                        print("AI service entered detection mode.")
-                    if usual_errors is not None:
-                        # Update in batches. Learning each odd window at once would hide the next one.
-                        if model is None or learned >= training_target:
+                    if usual_errors is None:
+                        training = [*training, vector]
+                        updated = True
+                        if len(training) == training_target:
+                            usual_errors = learn_errors(training)
+                            model = fit_model(training)
+                            print("AI service entered detection mode.")
+                    else:
+                        recent = [*recent, vector][-training_target:]
+                        # A new pattern must last a full batch before it counts as normal.
+                        updated = len(recent) == training_target and not 0 < streak < training_target
+                        if updated:
+                            training, recent = recent, []
                             usual_errors = [usual_errors[0], learn_errors(training)[1]]
                             model = fit_model(training)
-                            learned = 0
-                        state_update["usual_errors"] = json.dumps(usual_errors)
+                    if updated:
+                        status["cleanWindows"] = len(training)
+                        state_update["training"] = json.dumps(training)
+                        if usual_errors is not None:
+                            state_update["usual_errors"] = json.dumps(usual_errors)
             pipe.hset(STATE_KEY, mapping=state_update)
             pipe.set(STATUS_KEY, json.dumps(status), ex=STATUS_TTL_SECONDS)
             pipe.execute()

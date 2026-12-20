@@ -10,6 +10,7 @@ import redis
 from detector import STATE_KEY, STATUS_KEY, consume, parse_vector
 
 ENDPOINTS = 7
+USUAL_ROUTES = (7, 0, 5, 1, 4, 1, 2)
 STATUSES = ("200", "201", "400", "401", "403", "404", "409", "429", "500", "502", "503", "599")
 
 
@@ -77,6 +78,12 @@ def trained(*normal, target=8):
     assert store.run(*(normal or [window()] * target), target=target) == []
     assert store.statuses[-1]["cleanWindows"] == target
     return store
+
+
+def traffic(chance, *weights):
+    """About 50 requests spread over routes by weight."""
+    hits = chance.choices(range(len(weights)), weights, k=chance.randint(45, 55))
+    return window(len(hits), routes=[hits.count(route) for route in range(len(weights))])
 
 
 class ParserTests(unittest.TestCase):
@@ -184,6 +191,26 @@ class DetectionTests(unittest.TestCase):
         # Server errors never become normal this way.
         self.assertEqual(len(trained().run(*[window(s500=20)] * 30)), 29)
 
+    def test_incident_is_reported_whenever_it_starts_between_baseline_updates(self):
+        for target in (4, 8):
+            for earlier in range(2 * target + 1):
+                with self.subTest(target=target, earlier=earlier):
+                    alerts = trained(target=target).run(
+                        *[window()] * earlier, *[window(s404=25)] * 3 * target, target=target)
+                    first = target + earlier + 2
+                    # Every window alerts until the change has lasted a full batch.
+                    self.assertEqual(alerts, [f"{n}-0" for n in range(first, first + target - 1)])
+
+    def test_traffic_change_is_reported_whenever_it_starts_between_baseline_updates(self):
+        chance = random.Random(3)
+        usual = [traffic(chance, *USUAL_ROUTES) for _ in range(20)]
+        moved = [traffic(chance, 1) for _ in range(5)]
+        for earlier in (0, 10, 18, 19, 20, 39):
+            with self.subTest(earlier=earlier):
+                alerts = trained(*usual, target=20).run(
+                    *(usual * 2)[:earlier], *moved, target=20)
+                self.assertEqual(alerts, [f"{20 + earlier + n}-0" for n in range(2, 6)])
+
     def test_failures_that_creep_up_are_not_learned_as_normal(self):
         # One more failed request in every hundred, every four windows.
         alerts = trained(*[window(100)] * 8).run(*[window(100, s500=step // 4) for step in range(160)])
@@ -194,12 +221,8 @@ class DetectionTests(unittest.TestCase):
     def test_traffic_moving_to_one_route_alerts_then_becomes_normal(self):
         chance = random.Random(3)
 
-        def traffic(*weights):
-            hits = chance.choices(range(len(weights)), weights, k=chance.randint(45, 55))
-            return window(len(hits), routes=[hits.count(route) for route in range(len(weights))])
-
-        store = trained(*[traffic(5, 0, 3, 2) for _ in range(20)], target=20)
-        alerts = store.run(*[traffic(0, 0, 0, 0, 0, 1) for _ in range(40)], target=20)
+        store = trained(*[traffic(chance, *USUAL_ROUTES) for _ in range(20)], target=20)
+        alerts = store.run(*[traffic(chance, 1) for _ in range(40)], target=20)
         self.assertEqual(alerts[0], "22-0")
         self.assertEqual({alert["kind"] for alert in store.alerts}, {"model"})
         self.assertLess(int(alerts[-1].split("-")[0]), 50, "should accept the new pattern")
@@ -223,6 +246,13 @@ class StateTests(unittest.TestCase):
         self.assertEqual(FakeRedis(restarted.state).run(partial, partial), ["14-0"])
         self.assertEqual(FakeRedis(restarted.state).run(window(s500=50)), ["13-0"])
 
+    def test_restart_during_a_traffic_change_does_not_hide_it(self):
+        chance = random.Random(3)
+        store = trained(*[traffic(chance, *USUAL_ROUTES) for _ in range(20)], target=20)
+        moved = [traffic(chance, 1) for _ in range(6)]
+        self.assertEqual(store.run(*moved[:3], target=20), ["22-0", "23-0"])
+        self.assertEqual(FakeRedis(store.state).run(*moved[3:], target=20), ["25-0", "26-0"])
+
     def test_error_baseline_is_not_relearned_after_a_restart(self):
         store = trained(*[window(100)] * 8)
         self.assertEqual(store.run(*[window(100, s500=3)] * 20), [])
@@ -236,8 +266,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(larger.run(*[window()] * 4, target=12), [])
         self.assertEqual([status["cleanWindows"] for status in larger.statuses], [8, 9, 10, 11, 12])
         smaller = FakeRedis(previous)
-        smaller.run(window(), target=4)
-        self.assertEqual(len(json.loads(smaller.state["training"])), 4)
+        self.assertEqual(smaller.run(window(), window(s500=50), target=4), ["10-0"])
         self.assertEqual(
             smaller.statuses[0], {"cleanWindows": 4, "targetWindows": 4, "lastWindow": None})
 
