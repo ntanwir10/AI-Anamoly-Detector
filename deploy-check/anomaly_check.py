@@ -165,10 +165,11 @@ class Prometheus:
 
     def read(self, status, before, after, rollout, now):
         # Requests only count if they carry the status label. Otherwise a wrong label would look like zero errors.
+        end = now - after - rollout
+        start = end - (before // STEP_SECONDS - 1) * STEP_SECONDS
         totals, errors = (
             self.counts(self.get(
-                "query_range", query=self.query(match, STEP_SECONDS), step=STEP_SECONDS,
-                start=now - after - rollout - before + STEP_SECONDS, end=now - after - rollout,
+                "query_range", query=self.query(match, STEP_SECONDS), step=STEP_SECONDS, start=start, end=end,
             ), "values")
             for match in ('!=""', f'=~"{status}"')
         )
@@ -233,8 +234,8 @@ def prepare(options):
         raise CheckError("give --before one duration with --prometheus")
     before, after = duration((options.before or ["30m"])[0]), duration(options.after or "5m")
     rollout = duration(options.rollout)
-    if before < 5 * STEP_SECONDS or after < 60:
-        raise CheckError("--before must be at least 10m and --after at least 1m")
+    if before < 5 * STEP_SECONDS or after < STEP_SECONDS:
+        raise CheckError("--before must be at least 10m and --after at least 2m")
     for name in (options.metric, options.status_label):
         if not re.fullmatch(r"[a-zA-Z_:][a-zA-Z0-9_:]*", name):
             raise CheckError(f"{name!r} is not a Prometheus name")

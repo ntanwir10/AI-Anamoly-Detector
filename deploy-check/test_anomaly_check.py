@@ -105,6 +105,7 @@ class CommandTests(unittest.TestCase):
             (("--prometheus", "https://user:pw@example.test"), 3, "http(s) address"),
             (("--prometheus", "http://example.test", "--before", "5x"), 3, "not a duration"),
             (("--prometheus", "http://example.test", "--before", "5m"), 3, "at least 10m"),
+            (("--prometheus", "http://example.test", "--after", "119s"), 3, "at least 2m"),
             (("--prometheus", "http://example.test", "--metric", "a{}"), 3, "not a Prometheus name"),
             (("--prometheus", "http://example.test", "--listen", "8080"), 3, "--listen must look like"),
         ):
@@ -247,6 +248,18 @@ class PrometheusTests(unittest.TestCase):
         self.assertEqual({(int(p["start"]), int(p["end"]), int(p["step"])) for p in history},
                          {(end - 3600 + 120, end, 120)})
         self.assertEqual({int(params["time"]) for params in recent}, {1_000_000})
+
+    def test_history_always_runs_up_to_the_rollout(self):
+        # Whole two-minute steps. An uneven length drops its oldest minute, never the newest.
+        for before, steps in (("10m", 5), ("11m", 5), ("12m", 6), ("725s", 6)):
+            with self.subTest(before=before):
+                handler, url = self.start()
+                with patch.object(check.time, "time", return_value=1_000_000.0):
+                    self.run_check(url, "--before", before, "--rollout", "3m", "--server-errors-only")
+                for path, params, _ in handler.seen:
+                    if path.endswith("query_range"):
+                        times = range(int(params["start"]), int(params["end"]) + 1, int(params["step"]))
+                        self.assertEqual((times[-1], len(times)), (1_000_000 - 300 - 180, steps))
 
     def test_unusable_answers_mean_the_check_could_not_run(self):
         ok = b'{"status":"success","data":{"result":'

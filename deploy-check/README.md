@@ -32,7 +32,7 @@ This compares the last 5 minutes with the 30 minutes before the rollout. `--roll
 | Option | Default | Use |
 | --- | --- | --- |
 | `--selector` | all requests | Which service, as Prometheus label matchers |
-| `--before`, `--after` | `30m`, `5m` | Time windows |
+| `--before`, `--after` | `30m`, `5m` | Time windows, at least `10m` and `2m`. History is read in whole 2-minute steps |
 | `--metric` | `http_requests_total` | Request counter |
 | `--status-label` | `status` | Label holding the HTTP status |
 | `--min-requests` | `100` | Needed on each side before it will pass |
