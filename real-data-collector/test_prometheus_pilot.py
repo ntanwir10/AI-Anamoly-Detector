@@ -73,7 +73,20 @@ class PilotTest(unittest.TestCase):
             "schema_version": "1", "window_start_ms": 100500,
             "window_end_ms": 105500, "sample_count": 5,
         })
-        self.assertEqual(vector, [0.6, 0.2, 0, 0, 0, 0, 0, 0.6, 0, 0, 0, 0, 0, 0, 0, 0.2, 0, 0, 0, 1])
+        self.assertEqual(vector, [0.6, 0.2, 0, 0, 0, 0, 0, 0.6, 0, 0.2, 0, 0, 0, 0, 0, 0.2, 0, 0, 0, 1])
+
+    def test_every_error_code_counts_toward_a_monitored_feature(self):
+        for status, feature in (("422", "400"), ("4xx", "400"), ("504", "500"), ("501", "500"),
+                                ("5xx", "500"), ("503", "503"), ("304", None), (None, None)):
+            with self.subTest(status=status):
+                client = Mock()
+                series = {"method": "GET", "route": "/other", **({"status": status} if status else {})}
+                before, after = (pilot.parse_snapshot(response(at, (series, count)))
+                                 for at, count in ((100, "0"), (105, "10")))
+                self.assertEqual(pilot.publish_window(client, before, after), "published")
+                shares = json.loads(client.xadd.call_args.args[1]["data"])[7:19]
+                expected = [float(code == feature) for code in pilot.STATUSES]
+                self.assertEqual(shares, expected)
 
     def test_idle_reset_and_changed_series_skip_windows(self):
         client = Mock()

@@ -363,7 +363,7 @@ function RedisBloomViewer() {
                     label={`HTTP ${code}`}
                     value={count}
                     statusCode={code}
-                    isNew={["500", "502", "503"].includes(code)}
+                    isNew={code >= "500"}
                   />
                 ))
               : (

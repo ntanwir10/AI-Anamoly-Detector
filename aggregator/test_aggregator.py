@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import MagicMock, Mock
 
-from aggregator import IMPORTANT_ENDPOINTS, STATUS_CODES, read_snapshot, write_window
+from aggregator import IMPORTANT_ENDPOINTS, OTHER_ERRORS, STATUS_CODES, read_snapshot, write_window
 
 
 class WindowTests(unittest.TestCase):
@@ -10,10 +10,18 @@ class WindowTests(unittest.TestCase):
         redis = MagicMock()
         pipe = redis.pipeline.return_value.__enter__.return_value
         endpoints = [1] * len(IMPORTANT_ENDPOINTS)
-        statuses = [2] * len(STATUS_CODES)
-        pipe.execute.return_value = (["width", 100000, "count", 42], endpoints, statuses)
+        statuses = dict.fromkeys(STATUS_CODES + OTHER_ERRORS, 0) | {"200": 30, "400": 1, "500": 2}
+        statuses |= {"422": 3, "501": 1, "504": 5}
+        pipe.execute.return_value = (
+            ["width", 100000, "count", 42], endpoints, list(statuses.values()),
+        )
         _, counts = read_snapshot(redis)
-        self.assertEqual(counts, (42, *endpoints, *statuses))
+        self.assertEqual(len(counts), 20)
+        self.assertEqual(counts[:8], (42, *endpoints))
+        # Error codes without their own feature count toward 400 or 500.
+        shares = dict(zip(STATUS_CODES, counts[8:]))
+        self.assertEqual({code: n for code, n in shares.items() if n}, {"200": 30, "400": 4, "500": 8})
+        self.assertEqual(pipe.execute_command.call_args.args[2:], STATUS_CODES + OTHER_ERRORS)
         redis.pipeline.assert_called_once_with(transaction=True)
         self.assertEqual(pipe.execute_command.call_count, 3)
 

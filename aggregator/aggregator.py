@@ -20,6 +20,8 @@ IMPORTANT_ENDPOINTS = (
 STATUS_CODES = (
     "200", "201", "400", "401", "403", "404", "409", "429", "500", "502", "503", "599",
 )
+# These have no feature of their own, so they count toward 400 or 500.
+OTHER_ERRORS = tuple(str(code) for code in range(400, 600) if str(code) not in STATUS_CODES)
 STREAM_KEY = "system-fingerprints"
 SCHEMA_VERSION = "1"
 STREAM_LIMIT = 600
@@ -29,11 +31,14 @@ def read_snapshot(r: redis.Redis):
     with r.pipeline(transaction=True) as pipe:
         pipe.execute_command("CMS.INFO", "status-codes")
         pipe.execute_command("CMS.QUERY", "endpoint-frequency", *IMPORTANT_ENDPOINTS)
-        pipe.execute_command("CMS.QUERY", "status-codes", *STATUS_CODES)
+        pipe.execute_command("CMS.QUERY", "status-codes", *STATUS_CODES, *OTHER_ERRORS)
         info, endpoints, statuses = pipe.execute()
 
     sample_count = int(dict(zip(info[::2], info[1::2]))["count"])
-    counts = (sample_count, *(int(value) for value in endpoints + statuses))
+    outcomes = dict.fromkeys(STATUS_CODES, 0)
+    for code, count in zip(STATUS_CODES + OTHER_ERRORS, statuses, strict=True):
+        outcomes[code if code in outcomes else code[0] + "00"] += int(count)
+    counts = (sample_count, *map(int, endpoints), *outcomes.values())
     if len(counts) != 1 + len(IMPORTANT_ENDPOINTS) + len(STATUS_CODES):
         raise ValueError("Unexpected Redis sketch response")
     return time.time_ns() // 1_000_000, counts

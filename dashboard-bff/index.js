@@ -192,9 +192,7 @@ const endpoints = [
   "GET:/api/data", "GET:/api/error", "GET:/api/users", "POST:/api/users",
   "GET:/api/orders", "GET:/api/admin", "GET:/api/gateway",
 ];
-const statusCodes = [
-  "200", "201", "400", "401", "403", "404", "409", "429", "500", "502", "503", "599",
-];
+const statusCodes = Array.from({ length: 500 }, (_, index) => String(100 + index));
 
 async function sketchCounts(key, values) {
   const counts = await redisClient.sendCommand(["CMS.QUERY", key, ...values]);
