@@ -1,0 +1,68 @@
+name: Deployment error check
+description: Fail the job if errors went up after a deploy.
+inputs:
+  prometheus-url:
+    description: Prometheus address. Leave out to pass counts in before and after.
+    default: ''
+  prometheus-token:
+    description: Bearer token. Needs an https address.
+    default: ''
+  selector:
+    description: Which requests, for example job="checkout".
+    default: ''
+  metric:
+    description: Request counter.
+    default: http_requests_total
+  status-label:
+    description: Label with the HTTP status.
+    default: status
+  before:
+    description: History length with Prometheus, or errors/requests pairs separated by spaces.
+    default: 30m
+  after:
+    description: Time since the deploy with Prometheus, or errors/requests.
+    default: 5m
+  rollout:
+    description: Time the deploy took, left out of both sides.
+    default: 0s
+  min-requests:
+    description: Requests needed on each side.
+    default: '100'
+  server-errors-only:
+    description: Set to true to ignore 4xx responses.
+    default: 'false'
+  allow-unsure:
+    description: Set to true to let the job pass when the check can't tell.
+    default: 'false'
+outputs:
+  result:
+    description: pass, fail, unsure or error.
+    value: ${{ steps.check.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        PROMETHEUS_URL: ${{ inputs.prometheus-url }}
+        PROMETHEUS_TOKEN: ${{ inputs.prometheus-token }}
+        SELECTOR: ${{ inputs.selector }}
+        METRIC: ${{ inputs.metric }}
+        STATUS_LABEL: ${{ inputs.status-label }}
+        BEFORE: ${{ inputs.before }}
+        AFTER: ${{ inputs.after }}
+        ROLLOUT: ${{ inputs.rollout }}
+        MIN_REQUESTS: ${{ inputs.min-requests }}
+        SERVER_ERRORS_ONLY: ${{ inputs.server-errors-only }}
+        ALLOW_UNSURE: ${{ inputs.allow-unsure }}
+      run: |
+        read -r -a before <<< "$BEFORE"
+        args=("--selector=$SELECTOR" "--metric=$METRIC" "--status-label=$STATUS_LABEL"
+              "--after=$AFTER" "--rollout=$ROLLOUT" "--min-requests=$MIN_REQUESTS")
+        if [ "$SERVER_ERRORS_ONLY" = true ]; then args+=(--server-errors-only); fi
+        code=0
+        python3 "$GITHUB_ACTION_PATH/anomaly_check.py" "${args[@]}" --before "${before[@]}" || code=$?
+        case $code in 0) result=pass ;; 1) result=fail ;; 2) result=unsure ;; *) result=error ;; esac
+        echo "result=$result" >> "$GITHUB_OUTPUT"
+        if [ "$result" = unsure ] && [ "$ALLOW_UNSURE" = true ]; then code=0; fi
+        exit "$code"

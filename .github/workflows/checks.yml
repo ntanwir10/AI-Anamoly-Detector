@@ -60,6 +60,52 @@ jobs:
       - run: python -m pip install -r client-sdks/integration_examples/requirements.txt
       - run: python client-sdks/integration_examples/check_examples.py
 
+  deploy-check:
+    name: Deployment check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s deploy-check
+      - name: Healthy deploy
+        id: healthy
+        uses: ./deploy-check
+        with:
+          before: 1000/100000
+          after: 9/900
+      - name: Broken deploy
+        id: broken
+        continue-on-error: true
+        uses: ./deploy-check
+        with:
+          before: 1000/100000
+          after: 45/900
+      - name: Too little traffic
+        id: unsure
+        continue-on-error: true
+        uses: ./deploy-check
+        with:
+          before: 1000/100000
+          after: 0/40
+      - name: Too little traffic, allowed
+        id: allowed
+        uses: ./deploy-check
+        with:
+          before: 1000/100000
+          after: 0/40
+          allow-unsure: 'true'
+      - name: Confirm the four verdicts
+        env:
+          RESULTS: >-
+            ${{ steps.healthy.outcome }}/${{ steps.healthy.outputs.result }}
+            ${{ steps.broken.outcome }}/${{ steps.broken.outputs.result }}
+            ${{ steps.unsure.outcome }}/${{ steps.unsure.outputs.result }}
+            ${{ steps.allowed.outcome }}/${{ steps.allowed.outputs.result }}
+        run: |
+          echo "$RESULTS"
+          test "$RESULTS" = "success/pass failure/fail failure/unsure success/unsure"
+      - run: docker build --quiet --tag deploy-check deploy-check
+      - run: docker run --rm --network none deploy-check --before 1000/100000 --after 9/900
+
   compose:
     runs-on: ubuntu-latest
     steps:
