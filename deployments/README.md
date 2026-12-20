@@ -28,9 +28,21 @@ Check collector health at `https://<certificate-hostname>:8443/health` and use t
 
 Ingress limits SDK writes to 30 requests per second per peer IP with a burst of 60. Oversized requests return HTTP 413. Excess writes return HTTP 429. If a separate reverse proxy fronts this ingress, the limit applies to that proxy's connection address until a trusted client-IP configuration is defined.
 
-The deployment starts no synthetic traffic. The detector waits for the configured number of clean, observed windows. Its fixed endpoint and status buckets represent a limited model contract. Set `TRAINING_TARGET` to choose the number of clean windows, with at least four. Keep only one detector writer for a given checkpoint.
+The deployment starts no synthetic traffic. The detector reports outages from the first window. For partial failures and unusual traffic it first learns what is normal, from 60 observed windows by default, about 5 minutes of traffic. Set `TRAINING_TARGET` to change that, with at least four. Fewer windows means more false alerts. For a quiet service, raise `INTERVAL_SECONDS` from 5 so that each window holds at least 20 requests. Its fixed endpoint and status buckets represent a limited model contract. See the [detection rules](../docs/ARCHITECTURE.md#fingerprints-and-detection). Keep only one detector writer for a given checkpoint.
 
 The deployment uses [Redis](https://hub.docker.com/_/redis), [Nginx](https://hub.docker.com/_/nginx), and [Gunicorn](https://pypi.org/project/gunicorn/27.0.1/). Kubernetes lives separately as an experimental template.
+
+### Learn the baseline again
+
+Do this when the detector learned during an incident, or when a service's normal error rate has changed for good. Stop the detector first, because it keeps the baseline in memory.
+
+```bash
+docker compose -f deployments/docker-compose.production.yml stop ai-service
+docker compose -f deployments/docker-compose.production.yml exec -T redis-stack redis-cli HDEL anomaly-detector:v1 training usual_errors
+docker compose -f deployments/docker-compose.production.yml start ai-service
+```
+
+It warms up again on the windows that follow, and still reports outages meanwhile. With the Prometheus overlay, the key is `anomaly-detector:v1:prometheus-system-fingerprints`.
 
 ## Prometheus pilot
 

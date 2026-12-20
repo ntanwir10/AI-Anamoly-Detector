@@ -28,7 +28,7 @@ The Python aggregator owns the SDK-backed stream. The Prometheus overlay selects
 | `detailed-metrics`, `business-metrics-stream`, `log-metrics-stream` | Enhanced collector telemetry, at most 10,000 entries per stream. |
 | `system-fingerprints`, `prometheus-system-fingerprints` | Measured windows, at most 600 per stream. |
 | `anomaly-alerts` | Retained model and rule alerts, at most 100 entries. |
-| `anomaly-detector:v1` | Default detector checkpoint, including training vectors and last processed window. The pilot appends `:prometheus-system-fingerprints`. |
+| `anomaly-detector:v1` | Default detector checkpoint, including training vectors, usual error shares, and last processed window. The pilot appends `:prometheus-system-fingerprints`. |
 | `anomaly-detector:v1:status` and the pilot equivalent | Detector heartbeat and progress with a 30-second TTL. |
 | `prometheus-source-health` | Expiring provider status for the Prometheus pilot. |
 | `gears-demo-fingerprints` | Optional Gears output, isolated from the detector. |
@@ -45,9 +45,28 @@ A version 1 fingerprint stores `schema_version`, `window_start_ms`, `window_end_
 | Status shares | `200`, `201`, `400`, `401`, `403`, `404`, `409`, `429`, `500`, `502`, `503`, `599` |
 | Request rate | Observed sample count divided by window duration in seconds |
 
-Shares use the measured outcome count as their denominator. Unlisted endpoints and outcomes can contribute to volume. Empty observations, resets, unavailable dependencies, and invalid windows do not produce synthetic samples.
+Shares use the measured outcome count as their denominator. Other 4xx codes count toward `400` and other 5xx codes toward `500`, so a `422` or `504` is never invisible. Unlisted endpoints and other outcomes contribute only to volume. Empty observations, resets, unavailable dependencies, and invalid windows do not produce synthetic samples.
 
-The detector validates the vector, window bounds, and rate. It trains on observed windows with zero measured failures. `TRAINING_TARGET` is clamped to 4–600. Demo Compose defaults to 4 and single-host Compose to 8. After warm-up, the seeded Isolation Forest scores windows against the retained baseline. An explicit rule also triggers when the observed share of `500`, `502`, `503`, and `599` outcomes reaches 50%. Model deviations use `kind: model` and the explicit rule uses `kind: rule`. Keep one writer per checkpoint. Latency and custom numeric fields are available for inspection outside version 1 scoring.
+The detector validates the vector, window bounds, and rate, then checks each window in this order.
+
+| Check | Alerts when | `kind` |
+| --- | --- | --- |
+| Outage | At least half of requests fail with a 5xx or transport error, adding up to at least 5 over consecutive windows. Active from the first window, including during warm-up | `rule` |
+| Server errors | Their share is well above normal, two windows in a row | `rule` |
+| Client errors | Their 4xx share is well above normal, two windows in a row. Needs a finished warm-up | `rule` |
+| Traffic pattern | The seeded Isolation Forest finds the window unlike recent traffic, two windows in a row. Needs a finished warm-up | `model` |
+
+"Well above normal" means at least 5 such errors, and a share above the usual one by the largest of 4 standard errors, 4 times its usual variation between windows, or 2 percentage points. During warm-up, the detector assumes that up to 10% server errors can be normal.
+
+`TRAINING_TARGET` sets the number of warm-up windows, clamped to 4–600. Demo Compose defaults to 4 and single-host Compose to 60, which is 5 minutes. Windows with unusual server errors are never learned from. The usual server error share is learned once, during warm-up, so a service that fails slowly does not become the new normal. The usual client error share and the traffic model are updated after every `TRAINING_TARGET` accepted windows, so they follow daily and permanent changes.
+
+Known limits:
+
+- A traffic surge alone does not alert. Neither does a change of route or volume if the service only ever used one route during training.
+- Server errors already present during warm-up are learned as normal. A lasting rise in server errors keeps alerting. In both cases, [learn the baseline again](../deployments/README.md#learn-the-baseline-again) once the new level is accepted.
+- Quiet services see partial failures late. With 5 requests per window, a 20% failure was caught within 10 minutes in 60% of simulated runs, against 100% within a minute at 30 requests per window. Aim for at least 20 requests per window by raising `INTERVAL_SECONDS`. Outages are not affected.
+
+Keep one writer per checkpoint. Latency and custom numeric fields are available for inspection outside version 1 scoring.
 
 Readiness of the transport is independent of detector progress. The BFF reports `unavailable` for absent or invalid status, `idle` before a valid window, `warming_up` during training, `active` after training, and `stale` when the last observed window is older than the greater of 30 seconds or three window durations.
 
