@@ -129,6 +129,13 @@ assert.ok(replay.some(({ id }) => id === marker));
 assert.ok(replay.every(({ id }) => id !== incident.id));
 console.log('BFF restart preserved the incident and replayed the alert written during downtime.');
 
+redis('FLUSHALL');
+await eventually('Collector did not restore its counters after Redis lost its data', async () =>
+  (await fetch(`${collector}/health`, { headers: { Connection: 'close' } })).ok, 15_000);
+await request(`${collector}/forward/service-b/api/data`);
+assert.equal((await api('/redis-data')).statusCodes['200'], 1);
+console.log('Counting resumed after Redis lost its data, with no restart.');
+
 compose(['stop', 'service-b']);
 const before = (await api('/redis-data')).statusCodes['599'] ?? 0;
 await request(`${collector}/forward/service-b/api/data`, 502);

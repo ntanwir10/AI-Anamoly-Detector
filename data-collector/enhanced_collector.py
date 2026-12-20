@@ -7,7 +7,6 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from flask import Flask, request, Response
-import requests
 import redis
 from tenacity import retry, stop_after_attempt, wait_exponential
 import logging
@@ -16,7 +15,6 @@ import logging
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis-stack")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
-DEMO_UPSTREAM_URL = os.getenv("DEMO_UPSTREAM_URL", "").rstrip("/")
 
 
 def load_api_key():
@@ -111,7 +109,7 @@ def get_redis_client() -> redis.Redis:
 
 @app.before_request
 def authorize():
-    if API_KEY and request.endpoint in {"ingest", "get_config", "prometheus_metrics", "forward"}:
+    if API_KEY and request.endpoint in {"ingest", "get_config", "prometheus_metrics"}:
         auth = request.headers.get("Authorization", "")
         expected = hashlib.sha256(f"Bearer {API_KEY}".encode()).digest()
         actual = hashlib.sha256(auth.encode()).digest()
@@ -124,10 +122,8 @@ def oversized_request(_):
     return {"error": "JSON payload exceeds 256 KiB"}, 413
 
 
-@retry(
-    stop=stop_after_attempt(5), wait=wait_exponential(multiplier=0.5, min=0.5, max=5)
-)
 def init_structures(r: redis.Redis) -> None:
+    """Create missing sketches. Existing ones keep their counts."""
     for key, info in SKETCHES.items():
         try:
             if info == "CF.INFO":
@@ -140,9 +136,20 @@ def init_structures(r: redis.Redis) -> None:
 
 redis_client = get_redis_client()
 try:
-    init_structures(redis_client)
+    retry(
+        stop=stop_after_attempt(5), wait=wait_exponential(multiplier=0.5, min=0.5, max=5)
+    )(init_structures)(redis_client)
 except Exception:
     app.logger.warning("Failed to initialize Redis structures")
+
+
+def restore_sketches(error: redis.RedisError) -> None:
+    """Redis loses its sketches when it loses its data. Only act if it answered."""
+    if isinstance(error, redis.ResponseError):
+        try:
+            init_structures(redis_client)
+        except redis.RedisError:
+            app.logger.warning("Redis sketch recovery failed")
 
 
 @app.route("/")
@@ -156,7 +163,6 @@ def root():
             "business_metrics": "POST /api/business-metrics - Send business KPI metrics",
             "logs": "POST /api/logs - Send log-based metrics",
             "batch": "POST /api/batch - Send multiple metrics at once",
-            "forward": "GET /forward/<target_service>/<target_path> - Legacy forwarding (replace placeholders, e.g., /forward/service-b/api/data)",
             "health": "GET /health - Health check",
             "metrics_endpoint": "GET /metrics - Prometheus metrics",
             "config": "GET /config - View current configuration",
@@ -181,7 +187,8 @@ def health_check():
             "timestamp": time.time(),
             "version": "2.0.0",
         }
-    except redis.RedisError:
+    except redis.RedisError as error:
+        restore_sketches(error)
         return {
             "status": "unhealthy",
             "redis": "unavailable",
@@ -431,8 +438,9 @@ def ingest(kind):
             return Response(response[1], mimetype="application/json")
         if response[0] == "invalid":
             return Response(response[1], status=400, mimetype="application/json")
-    except redis.RedisError:
+    except redis.RedisError as error:
         app.logger.warning("Redis ingestion unavailable")
+        restore_sketches(error)
         if commands is None:
             return result, 400
     return {"error": "Ingestion unavailable"}, 503
@@ -478,72 +486,6 @@ anomaly_detector_uptime_seconds {time.monotonic() - started_at}
 
     except redis.RedisError:
         return Response("# Redis metrics unavailable\n", mimetype="text/plain"), 503
-
-
-# Legacy endpoint for backward compatibility
-@app.route("/forward/<target_service>/<path:target_path>", methods=["GET"])
-def forward(target_service: str, target_path: str):
-    """Legacy forwarding endpoint for backward compatibility"""
-    # Validate that template placeholders weren't used literally
-    if (
-        target_service.startswith("<")
-        or target_service.endswith(">")
-        or target_path.startswith("<")
-        or target_path.endswith(">")
-    ):
-        return Response(
-            json.dumps(
-                {
-                    "error": "Invalid service or path format",
-                    "message": f"Replace '<target_service>' with actual service name (e.g., 'service-b') and '<target_path>' with actual path (e.g., 'api/data')",
-                    "received": f"service='{target_service}', path='{target_path}'",
-                    "example": "GET /forward/service-b/api/data",
-                    "documentation": "See README.md for correct usage examples",
-                }
-            ),
-            status=400,
-            content_type="application/json",
-        )
-
-    if not DEMO_UPSTREAM_URL or target_service != "service-b":
-        return {"error": "Demo upstream unavailable for this service"}, 404
-
-    method = request.method
-    source_service = "service-a"
-    target_url = f"{DEMO_UPSTREAM_URL}/{target_path}"
-
-    try:
-        upstream = requests.request(method, target_url, timeout=5, allow_redirects=False)
-        status_code = upstream.status_code
-        endpoint_key = f"{method}:{'/' + target_path.strip('/')}"
-
-        try:
-            # Update probabilistic structures
-            redis_client.execute_command(
-                "CF.ADD", "service-calls", f"{source_service}:{target_service}"
-            )
-            redis_client.execute_command(
-                "CMS.INCRBY", "endpoint-frequency", endpoint_key, 1
-            )
-            redis_client.execute_command(
-                "CMS.INCRBY", "status-codes", str(status_code), 1
-            )
-        except Exception as e:
-            print(f"Redis update failed: {e}")
-
-        return Response(
-            upstream.content,
-            status=status_code,
-            content_type=upstream.headers.get("Content-Type", "text/plain"),
-        )
-    except requests.RequestException as e:
-        try:
-            redis_client.execute_command("CMS.INCRBY", "status-codes", "599", 1)
-        except Exception:
-            pass
-        return Response(
-            json.dumps({"error": str(e)}), status=502, content_type="application/json"
-        )
 
 
 if __name__ == "__main__":

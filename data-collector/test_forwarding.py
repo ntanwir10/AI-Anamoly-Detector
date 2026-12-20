@@ -11,33 +11,35 @@ import requests
 
 class DemoForwardingTests(unittest.TestCase):
     def test_forwarding_requires_configured_demo_service(self):
-        for module_name in ("collector", "enhanced_collector"):
-            with self.subTest(collector=module_name):
-                with patch.dict(os.environ, {"DEMO_UPSTREAM_URL": ""}), patch("redis.Redis"):
-                    collector = import_module(module_name)
+        with patch.dict(os.environ, {"DEMO_UPSTREAM_URL": ""}), patch("redis.Redis"):
+            collector = import_module("collector")
 
-                client = collector.app.test_client()
-                demo_route = "/forward/service-b/api/data"
-                with patch.object(collector.requests, "request") as forward:
-                    self.assertEqual(client.get(demo_route).status_code, 404)
-                    forward.assert_not_called()
+        client = collector.app.test_client()
+        demo_route = "/forward/service-b/api/data"
+        with patch.object(collector.requests, "request") as forward:
+            self.assertEqual(client.get(demo_route).status_code, 404)
+            forward.assert_not_called()
 
-                    with patch.object(collector, "DEMO_UPSTREAM_URL", "http://demo:3000"):
-                        self.assertEqual(
-                            client.get("/forward/unknown/api/data").status_code, 404
-                        )
-                        forward.assert_not_called()
+            with patch.object(collector, "DEMO_UPSTREAM_URL", "http://demo:3000"):
+                self.assertEqual(client.get("/forward/unknown/api/data").status_code, 404)
+                forward.assert_not_called()
 
-                        forward.return_value = SimpleNamespace(
-                            status_code=200, content=b"fixture", headers={}
-                        )
-                        response = client.get(demo_route)
-                        self.assertEqual(response.status_code, 200)
-                        self.assertEqual(response.data, b"fixture")
-                        self.assertEqual(
-                            forward.call_args.args, ("GET", "http://demo:3000/api/data")
-                        )
-                        self.assertIs(forward.call_args.kwargs["allow_redirects"], False)
+                forward.return_value = SimpleNamespace(
+                    status_code=200, content=b"fixture", headers={}
+                )
+                response = client.get(demo_route)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data, b"fixture")
+                self.assertEqual(forward.call_args.args, ("GET", "http://demo:3000/api/data"))
+                self.assertIs(forward.call_args.kwargs["allow_redirects"], False)
+
+    def test_enhanced_collector_never_forwards(self):
+        with patch.dict(os.environ, {"DEMO_UPSTREAM_URL": "http://demo:3000"}), patch("redis.Redis"):
+            collector = import_module("enhanced_collector")
+        with patch("requests.request") as forward:
+            response = collector.app.test_client().get("/forward/service-b/api/data")
+        self.assertEqual(response.status_code, 404)
+        forward.assert_not_called()
 
     def test_demo_counts_survive_topology_failure_and_include_transport_errors(self):
         with patch("redis.Redis"):

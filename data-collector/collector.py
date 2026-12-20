@@ -25,10 +25,8 @@ def get_redis_client() -> redis.Redis:
     )
 
 
-@retry(
-    stop=stop_after_attempt(5), wait=wait_exponential(multiplier=0.5, min=0.5, max=5)
-)
 def init_structures(r: redis.Redis) -> None:
+    """Create missing sketches. Existing ones keep their counts."""
     try:
         r.execute_command("CF.RESERVE", "service-calls", 1000000)
     except redis.ResponseError:
@@ -45,9 +43,20 @@ def init_structures(r: redis.Redis) -> None:
 
 redis_client = get_redis_client()
 try:
-    init_structures(redis_client)
+    retry(
+        stop=stop_after_attempt(5), wait=wait_exponential(multiplier=0.5, min=0.5, max=5)
+    )(init_structures)(redis_client)
 except Exception as e:
     print(f"Failed to initialize Redis structures: {e}")
+
+
+def restore_sketches(error: redis.RedisError) -> None:
+    """Redis loses its sketches when it loses its data. Only act if it answered."""
+    if isinstance(error, redis.ResponseError):
+        try:
+            init_structures(redis_client)
+        except redis.RedisError:
+            app.logger.warning("Redis sketch recovery failed")
 
 
 @app.route("/")
@@ -72,7 +81,8 @@ def health_check():
             checks.execute_command("CMS.INFO", "status-codes")
             checks.execute()
         return {"status": "healthy", "redis": "connected", "timestamp": time.time()}
-    except redis.RedisError:
+    except redis.RedisError as error:
+        restore_sketches(error)
         return {
             "status": "unhealthy",
             "redis": "unavailable",
@@ -168,8 +178,9 @@ def forward(target_service: str, target_path: str):
             counts.execute_command("CMS.INCRBY", "endpoint-frequency", endpoint_key, 1)
             counts.execute_command("CMS.INCRBY", "status-codes", str(status_code), 1)
             counts.execute()
-    except redis.RedisError:
+    except redis.RedisError as error:
         app.logger.warning("Redis request count update failed")
+        restore_sketches(error)
 
     if status_code != 599:
         try:
