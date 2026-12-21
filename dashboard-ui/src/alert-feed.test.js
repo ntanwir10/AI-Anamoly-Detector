@@ -27,11 +27,13 @@ test("history and WebSocket use the same backend for remote HTTP and same-origin
   expect(dashboardEndpoints(new URL("http://dashboard.test:3001"))).toEqual({
     history: "http://dashboard.test:8080/api/anomalies",
     metrics: "http://dashboard.test:8080/redis-data",
+    windows: "http://dashboard.test:8080/api/fingerprints",
     websocket: "ws://dashboard.test:8080/ws",
   });
   expect(dashboardEndpoints(new URL("https://dashboard.test"))).toEqual({
     history: "https://dashboard.test/api/anomalies",
     metrics: "https://dashboard.test/redis-data",
+    windows: "https://dashboard.test/api/fingerprints",
     websocket: "wss://dashboard.test/ws",
   });
   expect(dashboardEndpoints(new URL("https://dashboard.test"), "https://bff.test").websocket)

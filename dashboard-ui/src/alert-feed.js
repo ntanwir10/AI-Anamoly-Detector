@@ -9,6 +9,7 @@ export function dashboardEndpoints(page, backendUrl) {
   return {
     history: new URL("/api/anomalies", backend).href,
     metrics: new URL("/redis-data", backend).href,
+    windows: new URL("/api/fingerprints", backend).href,
     websocket: websocket.href,
   };
 }
