@@ -34,7 +34,8 @@ export function groupIncidents(alerts, windowMs = DEFAULT_WINDOW_MS) {
 // A traffic problem ends after clean windows. That uses the server's own times, so a wrong clock on
 // this computer cannot hide it. Other alerts report one event, so they only stay active for a minute.
 export function activeIncidents(incidents, detector, now = Date.now()) {
-  const newest = Math.max(detector?.lastWindow?.endMs ?? 0, incidents[0]?.lastMs ?? 0);
+  const lastTrafficAlert = incidents.find(({ source }) => source === "model")?.lastMs ?? 0;
+  const newest = Math.max(detector?.lastWindow?.endMs ?? 0, lastTrafficAlert);
   return incidents.filter(({ source, lastMs }) => (source === "model"
     ? newest - lastMs <= 4 * windowLength(detector)
     : now - lastMs <= EVENT_ACTIVE_MS));

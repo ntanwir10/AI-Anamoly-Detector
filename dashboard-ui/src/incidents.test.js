@@ -50,6 +50,12 @@ test("a problem is active until the server sees a run of clean windows", () => {
   expect(activeIncidents(incidents, detector("active", 100, 30_000))).toHaveLength(1);
 });
 
+test("an unrelated event does not end a traffic problem", () => {
+  const incidents = groupIncidents(newestFirst(alert(0), alert(600, { source: "log-rule", message: "Log error" })));
+  const active = activeIncidents(incidents, detector("stale", 0), T + 3_600_000);
+  expect(active.map(({ message }) => message)).toEqual(["Server errors"]);
+});
+
 test("a one-off event stops being active after a minute, even with no traffic windows", () => {
   const incidents = groupIncidents([alert(0, { source: "log-rule" })]);
   for (const state of [{ state: "idle", lastWindow: null }, detector("stale", -600), detector("active", 5), null]) {

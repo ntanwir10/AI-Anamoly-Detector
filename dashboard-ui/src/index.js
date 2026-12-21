@@ -49,6 +49,7 @@ function useAlerts() {
     const loadHistory = async () => {
       historyRequest?.abort();
       historySynchronized = false;
+      setHistoryStatus("loading");
       const controller = new AbortController();
       historyRequest = controller;
       const url = new URL(endpoints.history);
@@ -133,7 +134,9 @@ function useMetrics() {
       const [counts, recent] = await Promise.allSettled([read(endpoints.metrics), read(endpoints.windows)]);
       clearTimeout(timeout);
       if (!active) return;
-      setDetector(counts.value?.data?.detector ?? null);
+      // Keep the last known window. Without it, an outage that has ended would look current again.
+      const latest = counts.value?.data?.detector;
+      setDetector((previous) => ({ ...latest, lastWindow: latest?.lastWindow ?? previous?.lastWindow ?? null }));
       setStatus(counts.value?.ok ? "ok" : "error");
       if (counts.value?.ok) setMetrics(counts.value.data);
       if (recent.value?.ok) setWindows(toWindows(recent.value.data));

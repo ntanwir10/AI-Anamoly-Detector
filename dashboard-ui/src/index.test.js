@@ -153,6 +153,36 @@ describe("dashboard", () => {
     expect(status()).toBe("No recent traffic");
   });
 
+  test("losing metrics or the detector does not revive an outage that ended", async () => {
+    await open();
+    sees(3600);
+    await advance(5000);
+    await loadHistory([makeAlert(5, { source: "model", message: "Outage" })]);
+    expect(status()).toBe("No problems detected");
+    metrics.detector = { state: "unavailable" };
+    await advance(5000);
+    expect(status()).toBe("The detector is not running");
+    metricsOk = false;
+    delete metrics.detector;
+    await advance(5000);
+    expect(status()).toBe("Metrics unavailable");
+    expect(document.querySelector("[data-incident]").textContent).toContain("Ended");
+  });
+
+  test("does not say all is well until missed alerts have loaded after a reconnect", async () => {
+    await open();
+    await loadHistory([]);
+    expect(status()).toBe("No problems detected");
+    act(() => {
+      sockets[0].onclose();
+      jest.advanceTimersByTime(1000);
+      sockets[1].onopen();
+    });
+    expect(status()).toBe("Loading…");
+    await loadHistory([makeAlert(3, { source: "model", message: "Missed outage" })]);
+    expect(status()).toBe("Missed outage");
+  });
+
   test("shows recent windows, real route names and what is failing", async () => {
     await open();
     await loadHistory([]);
