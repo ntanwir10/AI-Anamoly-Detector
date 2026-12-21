@@ -247,9 +247,11 @@ class PrometheusTests(unittest.TestCase):
         def counted(match, window):
             series = f'{name}{{job="checkout",http_response_status_code{match}}}'
             appeared = f"(last_over_time({series}[{window}]) unless {series} offset {window})"
+            earlier = f"last_over_time({series}[1800s] offset {window})"
             return (
                 f"(sum(increase({series}[{window}]) and {series} offset {window}) or vector(0))"
-                f" + (sum(({appeared} - last_over_time({series}[1800s] offset {window}) >= 0) or {appeared}) or vector(0))"
+                f" + (sum((({appeared} - {earlier}) and (min_over_time({series}[{window}]) >= {earlier}))"
+                f" or {appeared}) or vector(0))"
             )
 
         for queries, window in ((history, "120s"), (recent, "600s")):

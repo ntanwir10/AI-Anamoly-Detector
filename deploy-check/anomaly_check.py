@@ -149,12 +149,13 @@ class Prometheus:
         # increase() ignores the first value of a new series. New instances start every counter afresh,
         # so on its own it can miss most errors right after a deploy. Count new series from zero instead.
         # One failed scrape also makes a series look new, so first subtract the last value it had, if any.
-        # A lower value than before means the instance restarted, so its count starts from zero too.
+        # A lower value than before, at any point, means the instance restarted, so count from zero too.
         appeared = f"(last_over_time({series}[{window}]) unless {series} offset {window})"
         earlier = f"last_over_time({series}[{REMEMBER_SECONDS}s] offset {window})"
+        unbroken = f"min_over_time({series}[{window}]) >= {earlier}"
         return (
             f"(sum(increase({series}[{window}]) and {series} offset {window}) or vector(0))"
-            f" + (sum(({appeared} - {earlier} >= 0) or {appeared}) or vector(0))"
+            f" + (sum((({appeared} - {earlier}) and ({unbroken})) or {appeared}) or vector(0))"
         )
 
     @staticmethod
