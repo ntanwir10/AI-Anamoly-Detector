@@ -66,6 +66,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m unittest discover -s deploy-check
+        env:
+          CHECK_QUERIES: '1'
       - name: Healthy deploy
         id: healthy
         uses: ./deploy-check

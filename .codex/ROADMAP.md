@@ -41,7 +41,9 @@ See [its guide](../deploy-check/README.md) for options, pipeline examples and li
 - **It says "can't tell"** when errors were very uneven before the deploy. Both early versions passed a release failing 30% of requests in that case.
 - **The bar of under 1% healthy deploys blocked is not met for bursty services.** No variant tested reached it.
 
-*Still open:* a run on recorded production traffic, real Argo Rollouts and Flagger clusters, and a published image, which waits for phase 1.
+**Replay** judges past deploys from Prometheus history, and measures false alarms at times when nothing was deployed.
+
+*Still open:* a replay on a real service's history, real Argo Rollouts and Flagger clusters, and a published image, which waits for phase 1.
 
 ### 3. Per service, any route (M)
 - One window, baseline and alert per service. Name the service and the routes that changed.
@@ -77,7 +79,7 @@ Latency detection, an OpenTelemetry receiver, separate teams in one install, aud
 
 ## Risks
 
-- **All accuracy figures are simulated.** Run the check beside real deploys in report-only mode for a few weeks before letting it block anything.
+- **All accuracy figures are simulated.** Replay a real service's past deploys before letting the check block anything.
 - **A pipeline check that blocks wrongly gets removed.** Keep false blocks rarer than flaky tests.
 - **Low-traffic services.** Below about 1 request per second, 5 minutes is too short. The check should say "not enough data", not pass.
 

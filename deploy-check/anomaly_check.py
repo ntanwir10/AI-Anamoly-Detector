@@ -12,6 +12,7 @@ import re
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -25,7 +26,9 @@ MIN_ERRORS = 5
 UNKNOWN_NORMAL = 0.1  # Without enough history, assume at most 10% errors is normal.
 WIDEST_MARGIN = 0.15  # A pass must mean less than this much above normal.
 STEP_SECONDS = 120  # Long enough for two samples at a one-minute scrape interval.
+REMEMBER_SECONDS = 1800  # How far back to look for a counter that was briefly missing.
 MAX_RESPONSE_BYTES = 1024 * 1024
+QUIET_CHECKS = 100  # At most this many checks of times when nothing was deployed.
 
 
 class CheckError(Exception):
@@ -145,9 +148,13 @@ class Prometheus:
         series, window = f"{self.metric}{{{matchers}}}", f"{seconds}s"
         # increase() ignores the first value of a new series. New instances start every counter afresh,
         # so on its own it can miss most errors right after a deploy. Count new series from zero instead.
+        # One failed scrape also makes a series look new, so first subtract the last value it had, if any.
+        # A lower value than before means the instance restarted, so its count starts from zero too.
+        appeared = f"(last_over_time({series}[{window}]) unless {series} offset {window})"
+        earlier = f"last_over_time({series}[{REMEMBER_SECONDS}s] offset {window})"
         return (
             f"(sum(increase({series}[{window}]) and {series} offset {window}) or vector(0))"
-            f" + (sum(last_over_time({series}[{window}]) unless {series} offset {window}) or vector(0))"
+            f" + (sum(({appeared} - {earlier} >= 0) or {appeared}) or vector(0))"
         )
 
     @staticmethod
@@ -214,6 +221,8 @@ def parse(argv):
     parser.add_argument("--server-errors-only", action="store_true", help="ignore 4xx responses")
     parser.add_argument("--min-requests", type=int, default=100, help="needed on each side (default %(default)s)")
     parser.add_argument("--json", action="store_true", help="print JSON")
+    parser.add_argument("--replay", metavar="FILE",
+                        help="judge past deploys: one time per line, then optionally good or bad and a name; - for stdin")
     parser.add_argument("--listen", metavar="HOST:PORT", help="answer over HTTP: 200 pass, 409 fail, 503 can't tell")
     return parser.parse_args(argv)
 
@@ -225,11 +234,13 @@ def prepare(options):
     if not options.prometheus:
         if not options.before or not options.after:
             raise CheckError("give --prometheus, or both --before and --after as errors/requests")
-        if options.listen:
-            raise CheckError("--listen needs --prometheus")
+        if options.listen or options.replay:
+            raise CheckError("--listen or --replay needs --prometheus")
         before, after = [counts(value) for value in options.before], counts(options.after)
         return lambda: [judge("errors", before, after, options.min_requests)]
 
+    if options.listen and options.replay:
+        raise CheckError("give --listen or --replay, not both")
     if options.before and len(options.before) > 1:
         raise CheckError("give --before one duration with --prometheus")
     before, after = duration((options.before or ["30m"])[0]), duration(options.after or "5m")
@@ -251,8 +262,8 @@ def prepare(options):
     source = Prometheus(options.prometheus, token, options.metric, options.status_label, options.selector)
     kinds = [("server errors", "5..")] + ([] if options.server_errors_only else [("client errors", "4..")])
 
-    def run():
-        now = int(time.time())
+    def run(now=None):
+        now = int(time.time()) if now is None else now
         return [
             judge(kind, *source.read(status, before, after, rollout, now), options.min_requests)
             for kind, status in kinds
@@ -272,6 +283,107 @@ def report(run):
         return ERROR, {"result": "error", "reason": str(error), "checks": []}
     code = overall(checks)
     return code, {"result": NAMES[code], "checks": checks}
+
+
+def read_deploys(path):
+    try:
+        text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise CheckError(f"{path} could not be read") from None
+    deploys = []
+    for number, line in enumerate(text.splitlines(), 1):
+        words = line.split()
+        if not words or words[0].startswith("#"):
+            continue
+        if re.fullmatch(r"\d{9,11}", words[0]):
+            at = int(words[0])
+        else:
+            try:
+                moment = datetime.fromisoformat(words[0].replace("Z", "+00:00"))
+            except ValueError:
+                raise CheckError(f"line {number} must start with a time such as 2026-12-01T10:00:00Z") from None
+            if moment.tzinfo is None:
+                raise CheckError(f"the time on line {number} needs a time zone, such as Z for UTC")
+            at = int(moment.timestamp())
+        outcome = words[1].lower() if len(words) > 1 and words[1].lower() in ("good", "bad") else None
+        label = " ".join(words[2 if outcome else 1:])
+        label = "".join(character if character.isprintable() else "?" for character in label)
+        deploys.append({"at": at, "label": label, "outcome": outcome})
+    if not deploys:
+        raise CheckError(f"no deploys in {path}")
+    return sorted(deploys, key=lambda deploy: deploy["at"])
+
+
+def quiet_times(deploys, before, settle):
+    """Times whose whole window lies between two deploys, spread evenly."""
+    times = []
+    for earlier, later in zip(deploys, deploys[1:]):
+        times.extend(range(earlier["at"] + settle + before, later["at"] - settle + 1, before + settle))
+    count = min(len(times), QUIET_CHECKS)
+    return [times[index * len(times) // count] for index in range(count)]
+
+
+def replay(options, run):
+    """Show what the check would have said about past deploys, and at times without one."""
+    after, rollout = duration(options.after or "5m"), duration(options.rollout)
+    before, settle = duration((options.before or ["30m"])[0]), rollout + after
+    now = int(time.time())
+    say = (lambda text: None) if options.json else (lambda text: print(text, flush=True))
+
+    def show(item, result, detail):
+        when = datetime.fromtimestamp(item["at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return f"{when}  {result.upper():<7} {item.get('label', '')}{f'  ({detail})' if detail else ''}".rstrip()
+
+    def look(item):
+        checks = run(item["at"] + settle)
+        item.update(result=NAMES[overall(checks)], checks=checks)
+        failed = [check for check in checks if check["result"] == "fail"]
+        changes = (f"{c['kind']} {c['before']['share']:.1%} -> {c['after']['share']:.1%}" for c in failed)
+        reasons = (check["reason"] for check in checks if item["result"] == "unsure" and check["reason"])
+        return show(item, item["result"], ", ".join(changes) or next(reasons, ""))
+
+    def tally(items):
+        return {name: sum(item["result"] == name for item in items) for name in NAMES[:3]}
+
+    deploys = read_deploys(options.replay)
+    ready = [deploy for deploy in deploys if deploy["at"] + settle <= now]
+    if not ready:
+        raise CheckError("no deploys old enough to judge")
+    for deploy in ready:
+        say(look(deploy))
+    for deploy in deploys[len(ready):]:
+        say(show(deploy, "skipped", f"less than {settle / 60:g} minutes ago"))
+
+    results = tally(ready)
+    say(f"\n{len(ready)} deploy{'s' * (len(ready) != 1)}: {results['pass']} pass, {results['fail']} fail, "
+        f"{results['unsure']} can't tell.")
+    bad, good = ([d for d in ready if d["outcome"] == outcome] for outcome in ("bad", "good"))
+    if bad or good:
+        say(f"Known bad: {tally(bad)['fail']} of {len(bad)} caught. "
+            f"Known good: {tally(good)['fail']} of {len(good)} wrongly failed.")
+
+    # Skip deploys from before the data starts. Later ones without traffic were still deploys, so keep them.
+    first = next((i for i, d in enumerate(ready) if any(c["before"]["requests"] for c in d["checks"])), len(ready))
+    quiet = [{"at": at} for at in quiet_times(ready[first:], before, settle)]
+    lines = [look(moment) for moment in quiet]
+    calm = tally(quiet)
+    judged = calm["pass"] + calm["fail"]
+    if not quiet:
+        say("No quiet time between these deploys to measure false alarms.")
+    else:
+        meaning = ""
+        if calm["fail"]:
+            meaning = " Each one is a false alarm, unless something else broke then:"
+        elif judged:  # Seeing none in n checks still allows a true rate of about 3/n.
+            meaning = f" The real rate is probably under {min(1, 3 / judged):.0%}."
+        say(f"With no deploy: {calm['fail']} of {judged} failed, {calm['unsure']} can't tell.{meaning}")
+        for line, moment in zip(lines, quiet):
+            if moment["result"] == "fail":
+                say(f"  {line}")
+    if options.json:
+        print(json.dumps({"deploys": ready, "quiet": quiet, "summary": {
+            "deploys": results, "known_bad": tally(bad), "known_good": tally(good), "quiet": calm}}))
+    return PASS
 
 
 def serve(address, run):
@@ -316,9 +428,15 @@ def serve(address, run):
 
 def main(argv=None):
     options = parse(argv)
-    run = prepare(options)
-    if options.listen:
-        serve(options.listen, run)
+    try:
+        run = prepare(options)
+        if options.replay:
+            return replay(options, run)
+        if options.listen:
+            serve(options.listen, run)
+    except CheckError as error:
+        print(f"ERROR: {error}.", file=sys.stderr)
+        return ERROR
     code, body = report(run)
     if options.json:
         print(json.dumps(body))
@@ -332,9 +450,6 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except CheckError as problem:
-        print(f"ERROR: {problem}.", file=sys.stderr)
-        sys.exit(ERROR)
     except KeyboardInterrupt:
         sys.exit(130)
     except Exception as problem:  # Python would exit 1, which means the deploy failed.
