@@ -11,6 +11,7 @@ Built for the **Beyond the Cache** prompt. [Redis AI Challenge](https://dev.to/c
 | Local demo | Watch seeded traffic warm the detector, then switch to a reproducible failure scenario | [Quick start](#quick-start) |
 | Local SDK profile | Try application, business, and log ingestion with synthetic data | [Integration guide](INTEGRATION_GUIDE.md) |
 | Single-host HTTPS | Run SDK ingestion and the dashboard behind authenticated TLS ingress with private Redis | [Deployment guide](deployments/README.md) |
+| Deployment check | Pass or fail a deploy on whether errors went up. One command, no Redis or dashboard | [Deployment check](deploy-check/README.md) |
 | Prometheus pilot | Feed observed HTTP counter deltas to a separate detector checkpoint | [Prometheus overlay](deployments/README.md#prometheus-pilot) |
 | RedisGears showcase | Run a separate, one-shot fingerprint example | [Optional Gears demo](#optional-gears-demo) |
 
