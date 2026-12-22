@@ -18,7 +18,7 @@ export function StatusBanner({ summary, lastEnded, now }) {
     <section aria-label="Current status" className={`flex gap-4 rounded-lg border p-4 sm:p-6 ${box}`}>
       <Icon aria-hidden="true" className={`mt-1 h-6 w-6 shrink-0 ${icon}`} />
       <div className="min-w-0">
-        {/* Only the headline is announced. The times below change every second. */}
+        {/* Only the headline and its note are announced. The times change every second. */}
         <p role="status" className="text-xl font-semibold sm:text-2xl">{headline}</p>
         {incident && (
           <p className="mt-1 tabular-nums">
@@ -27,7 +27,8 @@ export function StatusBanner({ summary, lastEnded, now }) {
             {incident.service && `, in ${incident.service}`}
           </p>
         )}
-        {detail && <p className="mt-1 text-sm text-muted-foreground">{detail}</p>}
+        {/* Always rendered: a live region added together with its text is often not read out. */}
+        <p role="status" className={detail ? "mt-1 text-sm text-muted-foreground" : "sr-only"}>{detail}</p>
         {tone === "ok" && lastEnded && (
           <p className="mt-1 text-sm tabular-nums text-muted-foreground">
             Last problem ended {formatAgo(lastEnded.lastMs, now)}.

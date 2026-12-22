@@ -129,12 +129,21 @@ describe("dashboard", () => {
     expect(document.title).not.toContain("(!)");
   });
 
-  test("announces only the headline, not every alert or every tick", async () => {
+  test("announces the headline and its note, not every alert or every tick", async () => {
     await open();
+    const announced = () => [...document.querySelectorAll("[role='status']")].map((region) => region.textContent);
+    // The note's region is there before it has anything to say.
+    expect(announced()).toEqual(["Loading…", ""]);
     receive(...[1, 2, 3].map((at) => makeAlert(at)));
     expect(document.querySelectorAll("[role='alert'], [aria-live]")).toHaveLength(0);
-    expect(document.querySelectorAll("[role='status']")).toHaveLength(1);
-    expect(status()).toBe("Alert 3");
+    expect(announced()).toEqual(["Alert 3", "2 other problems are also active."]);
+    await advance(8000);
+    expect(page()).toContain("last seen 5s ago");
+    expect(announced()).toEqual(["Alert 3", "2 other problems are also active."]);
+
+    // Losing the server mid-incident leaves the headline alone, so the note must carry it.
+    act(() => sockets[0].onclose());
+    expect(announced()).toEqual(["Alert 3", "Can't reach the server, so this may be out of date. Reconnecting…"]);
   });
 
   test("says so when it is blind instead of looking healthy", async () => {
