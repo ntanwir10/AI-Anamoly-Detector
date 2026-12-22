@@ -209,10 +209,13 @@ describe("dashboard", () => {
     await open();
     await loadHistory([makeAlert(5, { source: "model", message: "Outage" }), makeAlert(-300)]);
     expect(causes()).toEqual(["Outage", "Alert -300"]);
+    dismiss().focus();
     act(() => dismiss().click());
     expect(causes()).toEqual(["Outage"]);
     expect(status()).toBe("Outage");
     expect(dismiss()).toBeUndefined();
+    // The button is gone, so keyboard focus moves to the list instead of the top of the page.
+    expect(document.activeElement.textContent).toBe("Incidents");
 
     sees(60);
     await advance(5000);

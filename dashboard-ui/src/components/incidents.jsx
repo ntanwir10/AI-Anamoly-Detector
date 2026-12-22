@@ -48,12 +48,14 @@ const origin = ({ source, service }) => [
 
 export function IncidentList({ incidents, active, historyStatus, now, onDismiss }) {
   const ended = incidents.filter((incident) => !active.includes(incident));
+  const heading = React.useRef(null);
   return (
     <Card className="p-4 sm:p-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="font-semibold">Incidents</h2>
+        <h2 ref={heading} tabIndex={-1} className="font-semibold">Incidents</h2>
         {ended.length > 0 && (
-          <button type="button" onClick={() => onDismiss(ended)}
+          // The button goes away once clicked, so keep focus in this card.
+          <button type="button" onClick={() => { onDismiss(ended); heading.current.focus(); }}
             className="-mx-2 rounded px-2 py-2 text-sm text-muted-foreground hover:text-foreground">
             Dismiss ended
           </button>
