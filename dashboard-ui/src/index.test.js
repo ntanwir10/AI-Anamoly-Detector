@@ -21,6 +21,7 @@ describe("dashboard", () => {
   const sees = (seconds) => {
     metrics.detector.lastWindow = { startMs: START + seconds * 1000 - 5000, endMs: START + seconds * 1000 };
   };
+  const beat = () => act(() => sockets[sockets.length - 1].onmessage({ data: '{"type":"heartbeat"}' }));
   const open = async () => {
     await act(async () => { require("./index"); });
     act(() => sockets[0].onopen());
@@ -99,6 +100,33 @@ describe("dashboard", () => {
     expect(causes().slice(0, 4)).toEqual(["Alert 34", "Alert 33", "Alert 32", "Alert 31"]);
   });
 
+  test("replaces a connection that goes silent, and loads what it missed", async () => {
+    await open();
+    await loadHistory([]);
+    for (let count = 0; count < 4; count += 1) {
+      await advance(10_000);
+      beat();
+    }
+    expect(sockets).toHaveLength(1);
+
+    // The connection dies during an outage, without a close event. That must not look like a recovery.
+    const outage = { message: "Outage", source: "model" };
+    receive(makeAlert(40, outage));
+    for (const at of [45, 50, 55]) {
+      sees(at);
+      await advance(5000);
+      expect(status()).toBe("Outage");
+    }
+    expect(sockets[0].close).toHaveBeenCalled();
+    expect(page()).toContain("Can't reach the server, so this may be out of date.");
+    await advance(1000);
+    expect(sockets).toHaveLength(2);
+    act(() => sockets[1].onopen());
+    await loadHistory([45, 50, 55].map((at) => makeAlert(at, outage)));
+    expect(status()).toBe("Outage");
+    expect(page()).toContain("For 15s, 4 alerts");
+  });
+
   test("a repeating outage is one incident that visibly starts, ages and ends", async () => {
     await open();
     await loadHistory([]);
@@ -122,7 +150,10 @@ describe("dashboard", () => {
     expect(page()).toContain("last seen 7s ago");
 
     sees(65);
-    await advance(18_000);
+    beat();
+    await advance(9000);
+    beat();
+    await advance(9000);
     expect(status()).toBe("No problems detected");
     expect(page()).toContain("Last problem ended 25s ago.");
     expect(document.querySelector("[data-incident]").textContent).toContain("Ended");
@@ -171,6 +202,7 @@ describe("dashboard", () => {
     metrics.detector = { state: "unavailable" };
     await advance(5000);
     expect(status()).toBe("The detector is not running");
+    beat();
     metricsOk = false;
     delete metrics.detector;
     await advance(5000);
