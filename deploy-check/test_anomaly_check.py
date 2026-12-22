@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -107,6 +108,9 @@ class CommandTests(unittest.TestCase):
             (("--prometheus", "http://example.test", "--before", "5m"), 3, "at least 10m"),
             (("--prometheus", "http://example.test", "--after", "119s"), 3, "at least 2m"),
             (("--prometheus", "http://example.test", "--metric", "a{}"), 3, "not a Prometheus name"),
+            (("--before", "1/10", "--after", "1/10", "--replay", "x"), 3, "needs --prometheus"),
+            (("--prometheus", "http://example.test", "--replay", "/nonexistent"), 3, "could not be read"),
+            (("--prometheus", "http://example.test", "--replay", "x", "--listen", "a:1"), 3, "not both"),
             (("--prometheus", "http://example.test", "--listen", "8080"), 3, "--listen must look like"),
         ):
             with self.subTest(arguments=arguments):
@@ -148,6 +152,9 @@ class FakePrometheus(BaseHTTPRequestHandler):
     after = {"total": 5000, "5..": 50, "4..": 100}
     raw = None
     seen = []
+    since = 0  # No data before this moment.
+    idle = staticmethod(lambda at: False)  # Moments without any traffic.
+    bad = staticmethod(lambda at: False)  # Moments at which 30% of recent requests had failed.
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -167,8 +174,11 @@ class FakePrometheus(BaseHTTPRequestHandler):
             result = [{"metric": {}, "values": [[at, str(self.before[kind])] for at in times]}]
             empty = self.before[kind] is None
         else:
-            result = [{"metric": {}, "value": [float(params["time"]), f"{self.after[kind]}.3"]}]
+            count = 1500 if kind == "5.." and self.bad(float(params["time"])) else self.after[kind]
+            result = [{"metric": {}, "value": [float(params["time"]), f"{count}.3"]}]
             empty = self.after[kind] is None
+        moment = float(params.get("time", params.get("end")))
+        empty = empty or moment < self.since or self.idle(moment)
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps({"status": "success", "data": {"result": [] if empty else result}}).encode())
@@ -236,9 +246,12 @@ class PrometheusTests(unittest.TestCase):
         name = "http_server_request_duration_seconds_count"
         def counted(match, window):
             series = f'{name}{{job="checkout",http_response_status_code{match}}}'
+            appeared = f"(last_over_time({series}[{window}]) unless {series} offset {window})"
+            earlier = f"last_over_time({series}[1800s] offset {window})"
             return (
                 f"(sum(increase({series}[{window}]) and {series} offset {window}) or vector(0))"
-                f" + (sum(last_over_time({series}[{window}]) unless {series} offset {window}) or vector(0))"
+                f" + (sum((({appeared} - {earlier}) and (min_over_time({series}[{window}]) >= {earlier}))"
+                f" or {appeared}) or vector(0))"
             )
 
         for queries, window in ((history, "120s"), (recent, "600s")):
@@ -291,6 +304,126 @@ class PrometheusTests(unittest.TestCase):
         source.url = elsewhere
         source.get("query", query="m", time=1)
         self.assertEqual(target.seen[0][2], "Bearer private-value")
+
+    def replay(self, url, lines, *arguments, now=2_000_000_000):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8") as deploys:
+            deploys.write(lines)
+            deploys.flush()
+            with patch.object(check.time, "time", return_value=float(now)):
+                return self.run_check(url, "--replay", deploys.name, "--rollout", "2m", *arguments)
+
+    def test_replay_judges_each_deploy_as_if_run_right_after_it(self):
+        first, second = 1_900_000_000, 1_900_090_000
+        handler, url = self.start(bad=staticmethod(lambda at: at == second + 420))
+        code, text = self.replay(url, (
+            "# production deploys\n\n"
+            f"{second} bad v2 checkout broken\n"
+            "2030-03-17T17:46:40Z good v1\n"
+        ))
+        self.assertEqual(code, check.PASS)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "2030-03-17 17:46 UTC  PASS    v1")
+        self.assertEqual(lines[1], "2030-03-18 18:46 UTC  FAIL    v2 checkout broken  (server errors 1.0% -> 30.0%)")
+        self.assertIn("2 deploys: 1 pass, 1 fail, 0 can't tell.", text)
+        self.assertIn("Known bad: 1 of 1 caught. Known good: 0 of 1 wrongly failed.", text)
+        # Two minutes of rollout and five after it, with history ending when the deploy began.
+        self.assertIn(first + 420, {int(params["time"]) for path, params, _ in handler.seen if path.endswith("/query")})
+        self.assertIn(first, {int(params["end"]) for path, params, _ in handler.seen if path.endswith("query_range")})
+
+    def test_replay_measures_false_alarms_when_nothing_was_deployed(self):
+        start, day = 1_900_000_000, 86_400
+        deploys = [start, start + day, start + 2 * day]
+        _, url = self.start(bad=staticmethod(lambda at: start + 40_000 < at < start + 45_000))
+        code, text = self.replay(url, "\n".join(map(str, deploys)), "--json")
+        body = json.loads(text)
+        self.assertEqual(code, check.PASS)
+        self.assertLessEqual(len(body["quiet"]), check.QUIET_CHECKS)
+        self.assertGreater(len(body["quiet"]), check.QUIET_CHECKS / 2)
+        for quiet in body["quiet"]:
+            # The whole window lies between two deploys, after the earlier one has settled.
+            self.assertTrue(any(
+                earlier + 420 <= quiet["at"] - 1800 and quiet["at"] + 420 <= later
+                for earlier, later in zip(deploys, deploys[1:])))
+        failed = [quiet for quiet in body["quiet"] if quiet["result"] == "fail"]
+        self.assertTrue(failed)
+        self.assertEqual(body["summary"]["quiet"]["fail"], len(failed))
+        text = self.replay(url, "\n".join(map(str, deploys)))[1]
+        self.assertIn(f"With no deploy: {len(failed)} of {len(body['quiet'])} failed", text)
+
+    def test_quiet_times_are_spread_over_a_long_history(self):
+        deploys = [{"at": 1_900_000_000 + week * 604_800} for week in range(5)]
+        times = check.quiet_times(deploys, 1800, 420)
+        self.assertEqual(len(times), check.QUIET_CHECKS)
+        self.assertEqual(times, sorted(set(times)))
+        for earlier, later in zip(deploys, deploys[1:]):
+            self.assertEqual(sum(earlier["at"] < at < later["at"] for at in times), 25)
+
+    def test_quiet_windows_never_touch_a_deploy(self):
+        start, before, settle = 1_900_000_000, 1800, 420
+        for gap in range(0, 9000, 30):
+            times = check.quiet_times([{"at": start}, {"at": start + gap}], before, settle)
+            self.assertEqual(bool(times), gap >= before + 2 * settle)
+            for at in times:
+                self.assertGreaterEqual(at - before, start + settle)
+                self.assertLessEqual(at + settle, start + gap)
+
+    def test_no_false_alarms_in_a_small_sample_is_not_a_promise_of_none(self):
+        _, url = self.start()
+        text = self.replay(url, "1900000000\n1900086400\n")[1]
+        self.assertRegex(text, r"With no deploy: 0 of 3\d failed.*probably under (8|9)%")
+
+    def test_deploys_older_than_the_data_do_not_use_up_the_quiet_checks(self):
+        start = 1_900_000_000
+        _, url = self.start(since=start - 7200)
+        body = json.loads(self.replay(url, f"{start - 5_000_000}\n{start}\n{start + 86_400}\n", "--json")[1])
+        self.assertEqual([deploy["result"] for deploy in body["deploys"]], ["unsure", "pass", "pass"])
+        self.assertGreater(len(body["quiet"]), 30)
+        self.assertTrue(all(quiet["at"] > start for quiet in body["quiet"]))
+
+    def test_a_deploy_while_idle_is_not_quiet_time(self):
+        start, day = 1_900_000_000, 86_400
+        middle = start + day
+        _, url = self.start(idle=staticmethod(lambda at: abs(at - middle) < 1000))
+        body = json.loads(self.replay(url, f"{start}\n{middle}\n{start + 2 * day}\n", "--json")[1])
+        self.assertEqual([deploy["result"] for deploy in body["deploys"]], ["pass", "unsure", "pass"])
+        self.assertTrue(body["quiet"])
+        for quiet in body["quiet"]:
+            self.assertFalse(quiet["at"] - 1800 < middle + 420 and middle < quiet["at"] + 420)
+
+    def test_replay_with_close_deploys_has_no_quiet_time(self):
+        _, url = self.start()
+        code, text = self.replay(url, "1900000000\n1900001800\n")
+        self.assertEqual(code, check.PASS)
+        self.assertIn("No quiet time", text)
+        self.assertNotIn("Known", text)
+
+    def test_replay_skips_deploys_that_are_too_recent(self):
+        _, url = self.start()
+        text = self.replay(url, "1900000000 old\n1999999700 new\n")[1]
+        self.assertIn("SKIPPED new  (less than 7 minutes ago)", text)
+        self.assertIn("1 deploy: 1 pass", text)
+        code, text = self.replay(url, "1999999700\n")
+        self.assertEqual(code, check.ERROR)
+        self.assertIn("no deploys old enough", text)
+
+    def test_replay_rejects_unclear_times(self):
+        _, url = self.start()
+        for line, problem in (
+            ("yesterday v1", "line 1"), ("2026-12-01T10:00:00 v1", "time zone"),
+            ("2026-12-01", "time zone"), ("99999999999999999999 v1", "line 1"), ("# only a comment", "no deploys"),
+        ):
+            with self.subTest(line=line):
+                code, text = self.replay(url, line)
+                self.assertEqual(code, check.ERROR)
+                self.assertIn(problem, text)
+
+    def test_replay_stops_if_prometheus_fails_and_hides_control_characters(self):
+        _, url = self.start(raw=(500, {}, b""))
+        code, text = self.replay(url, "1900000000 v1\n")
+        self.assertEqual(code, check.ERROR)
+        self.assertIn("HTTP 500", text)
+        _, url = self.start()
+        self.assertNotIn("\x1b", self.replay(url, "1900000000 v1\x1b[31m\n")[1])
 
     def test_http_mode_answers_for_rollout_tools(self):
         for after, status, result in ((50, 200, "pass"), (2500, 409, "fail"), (None, 503, "unsure")):

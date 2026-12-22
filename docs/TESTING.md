@@ -35,7 +35,7 @@ npm ci --prefix client-sdks/javascript
 The BFF suite starts its own Redis process and needs `redis-server` and permission to use loopback sockets. Check the [SDK guide](../client-sdks/README.md) for opt-in integration and real Express and Flask example tests.
 
 ```bash
-python -m unittest discover -s deploy-check
+CHECK_QUERIES=1 python -m unittest discover -s deploy-check   # Without the variable, the tests that need Docker are skipped.
 ```
 
 ## Compose and browser checks

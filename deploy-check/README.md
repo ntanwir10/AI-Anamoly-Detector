@@ -37,6 +37,7 @@ This compares the last 5 minutes with the 30 minutes before the rollout. `--roll
 | `--status-label` | `status` | Label holding the HTTP status |
 | `--min-requests` | `100` | Needed on each side before it will pass |
 | `--server-errors-only` | off | Ignore 4xx |
+| `--replay` | off | Judge past deploys instead, see below |
 | `--json` | off | Print JSON |
 
 For OpenTelemetry metrics, add `--metric http_server_request_duration_seconds_count --status-label http_response_status_code`.
@@ -44,6 +45,48 @@ For OpenTelemetry metrics, add `--metric http_server_request_duration_seconds_co
 Prometheus must collect the metrics at least once a minute. With longer gaps the check usually can't tell.
 
 Set a bearer token with `PROMETHEUS_TOKEN` or `PROMETHEUS_TOKEN_FILE`. It is sent over https only, and never to a redirect.
+
+## Try it on past deploys first
+
+Replay shows what the check would have said about deploys you already made, using the history in Prometheus:
+
+```bash
+python3 deploy-check/anomaly_check.py --prometheus https://prometheus.example --selector 'job="checkout"' --rollout 2m --replay deploys.txt
+```
+
+`deploys.txt` has one deploy per line: when it started, then `good` or `bad` if you know, then a name. Only the time is required.
+
+```text
+2026-12-17T09:56:00Z bad v3 10% server errors
+2026-12-17T10:36:00Z good v3.1 rollback
+2026-12-17T17:05:00Z v4
+```
+
+Two ways to make that list:
+
+```bash
+gh api --paginate "repos/OWNER/REPO/deployments?environment=production" --jq '.[] | "\(.created_at) \(.ref)"' > deploys.txt
+```
+
+```bash
+git for-each-ref refs/tags --format='%(creatordate:iso-strict) %(refname:short)' > deploys.txt   # If tagging starts a deploy.
+```
+
+The result, shortened, for five days of generated traffic:
+
+```text
+2026-12-17 09:56 UTC  FAIL    v3 10% server errors  (server errors 1.0% -> 9.6%)
+2026-12-17 10:36 UTC  PASS    v3.1 rollback
+
+21 deploys: 18 pass, 3 fail, 0 can't tell.
+Known bad: 3 of 4 caught. Known good: 0 of 17 wrongly failed.
+With no deploy: 1 of 100 failed, 0 can't tell. Each one is a false alarm, unless something else broke then:
+  2026-12-18 00:34 UTC  FAIL      (server errors 1.0% -> 15.1%)
+```
+
+**"With no deploy" is your real false alarm rate.** The same check runs at up to 100 moments between deploys, when nothing shipped. You need no list of good and bad deploys for it. List every deploy, because a missing one counts as quiet time. Here the one failure was an unrelated incident, and the missed bad deploy raised errors from 1% to 2%, which is below the limit.
+
+Replay exits with 0 when it finishes, whatever it found. It sends 8 queries per moment, one at a time, and stops with exit code 3 if one of them fails.
 
 ## Without Prometheus
 
@@ -117,6 +160,6 @@ Simulated results, 2,000 deploys per cell, 30 minutes before against 5 minutes a
 
 These rates are for one kind of error with exact counts. By default 5xx and 4xx are both checked, so expect up to twice as many healthy deploys to fail. Use `--server-errors-only` if your 4xx rate jumps around, for example because of bots.
 
-Real traffic is messier. Run it without blocking anything for a few weeks first, and compare its verdicts with what you know happened.
+Real traffic is messier. [Replay your past deploys](#try-it-on-past-deploys-first) before letting it block anything.
 
-**What has been tested:** the command, container and HTTP mode against a real Prometheus server with generated traffic, including replaced instances, many routes, 15 and 60 second scrape intervals, and OpenTelemetry names. Counters that first appear after a deploy are counted from zero, because the usual `increase()` query missed over half the errors on a quiet service with 20 routes. If Prometheus starts collecting from a server that was already running, its whole history counts as new. The GitHub Action runs in this repository's CI. The Argo Rollouts and Flagger examples follow their documentation and have not been run on a cluster.
+**What has been tested,** with generated traffic only: the command, replay, container and HTTP mode against a real Prometheus server, including replaced instances, many routes, 15 and 60 second scrape intervals, and OpenTelemetry names. Counters that first appear after a deploy are counted from zero, because the usual `increase()` query missed over half the errors on a quiet service with 20 routes. A missed scrape or an in-place restart is counted correctly too. If Prometheus starts collecting from a server that was already running, or lost it for over 30 minutes, that server's whole history counts as new. The GitHub Action runs in this repository's CI. The Argo Rollouts and Flagger examples follow their documentation and have not been run on a cluster.
