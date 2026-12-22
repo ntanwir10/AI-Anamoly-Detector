@@ -72,6 +72,6 @@ Readiness of the transport is independent of detector progress. The BFF reports 
 
 ## Alert delivery and retention
 
-The Redis stream ID is the shared identifier across HTTP, WebSocket, and replay. On reconnect the dashboard requests events after its synchronized cursor, combines responses with live events, deduplicates, and shows newest first. It holds at most 100 and can display 10, 25, 50, or 100. Dismissal applies within the current visit. Reloading can show retained alerts again. Recovery is bounded by stream retention.
+The Redis stream ID is the shared identifier across HTTP, WebSocket, and replay. On reconnect the dashboard requests events after its synchronized cursor, combines responses with live events, deduplicates, and shows newest first. It holds at most 100 alerts. Repeats of the same alert within a minute, or four windows if longer, are shown as one incident. A traffic incident counts as active until four windows pass without its alert, judged by the server's times. Alerts from logs or business metrics count as active for one minute. Only ended incidents can be dismissed, for the current visit. Reloading can show retained alerts again. Recovery is bounded by stream retention.
 
 The demo binds only local ports and keeps Redis unpublished with append-only storage. The single-host deployment uses separate bearer and Basic authentication at its HTTPS ingress. For route contracts and recovery procedures, see the [API reference](API.md) and [deployment guide](../deployments/README.md).
