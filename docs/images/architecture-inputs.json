@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": {
+    "title": "Three ways in, one detector",
+    "locale": "en",
+    "output": "inputs.html",
+    "quality_profile": "showcase",
+    "repository": {"url": "https://github.com/ntanwir10/AI-Anamoly-Detector.git", "revision": "b3740aa5b2803709482802bdbdca73ecba14d52e"}
+  },
+  "stages": [{"label": "Source"}, {"label": "Collect"}, {"label": "Measure"}, {"label": "Detect"}, {"label": "Show"}],
+  "nodes": [
+    {"id": "app", "type": "external", "label": "Your app", "sublabel": "SDK or HTTP", "stage": 0, "row": 0, "sources": [{"path": "client-sdks/python/anomaly_client.py", "line": 135}]},
+    {"id": "demo", "type": "backend", "label": "service-a", "sublabel": "demo traffic", "stage": 0, "row": 1, "sources": [{"path": "service-a/index.js", "line": 13, "end_line": 28}]},
+    {"id": "prom", "type": "external", "label": "Prometheus", "sublabel": "your server", "stage": 0, "row": 2, "sources": [{"path": "deployments/docker-compose.prometheus.yml", "line": 6, "end_line": 13}]},
+    {"id": "sdk", "type": "backend", "label": "SDK collector", "sublabel": "Flask", "stage": 1, "row": 0, "sources": [{"path": "data-collector/enhanced_collector.py", "line": 304, "end_line": 312}, {"path": "data-collector/enhanced_collector.py", "line": 334, "end_line": 339}, {"path": "data-collector/enhanced_collector.py", "line": 358, "end_line": 371}]},
+    {"id": "relay", "type": "backend", "label": "Demo relay", "sublabel": "Flask", "stage": 1, "row": 1, "sources": [{"path": "data-collector/collector.py", "line": 154, "end_line": 180}]},
+    {"id": "pilot", "type": "backend", "label": "Pilot", "sublabel": "polls, 5 s default", "stage": 1, "row": 2, "sources": [{"path": "real-data-collector/prometheus_pilot.py", "line": 171, "end_line": 209}]},
+    {"id": "sketches", "type": "database", "label": "Sketches", "sublabel": "Redis Count-Min", "stage": 2, "row": 0, "sources": [{"path": "data-collector/enhanced_collector.py", "line": 304, "end_line": 307}]},
+    {"id": "aggregator", "type": "backend", "label": "aggregator", "sublabel": "5 s default", "stage": 2, "row": 1, "sources": [{"path": "aggregator/aggregator.py", "line": 30, "end_line": 86}]},
+    {"id": "windows", "type": "messagebus", "label": "Window stream", "sublabel": "Redis Stream", "stage": 2, "row": 2, "sources": [{"path": "aggregator/aggregator.py", "line": 59, "end_line": 70}, {"path": "real-data-collector/prometheus_pilot.py", "line": 174, "end_line": 185}]},
+    {"id": "detector", "type": "backend", "label": "ai-service", "sublabel": "detector", "stage": 3, "row": 2, "sources": [{"path": "ai-service/detector.py", "line": 13, "end_line": 19}, {"path": "ai-service/detector.py", "line": 129, "end_line": 169}]},
+    {"id": "alerts", "type": "messagebus", "label": "anomaly-alerts", "sublabel": "Redis Stream", "stage": 3, "row": 0, "sources": [{"path": "ai-service/detector.py", "line": 158, "end_line": 169}]},
+    {"id": "dashboard", "type": "frontend", "label": "Dashboard", "sublabel": "via dashboard-bff", "stage": 4, "row": 0, "sources": [{"path": "dashboard-bff/index.js", "line": 110, "end_line": 132}]}
+  ],
+  "flows": [
+    {"from": "app", "to": "sdk", "label": "metrics, logs", "variant": "emphasis"},
+    {"from": "demo", "to": "relay", "label": "requests", "variant": "emphasis"},
+    {"from": "prom", "to": "pilot", "label": "HTTP counters", "variant": "emphasis"},
+    {"from": "sdk", "to": "sketches", "label": "counts", "variant": "emphasis"},
+    {"from": "relay", "to": "sketches", "label": "counts", "variant": "emphasis"},
+    {"from": "sketches", "to": "aggregator", "label": "totals", "variant": "emphasis"},
+    {"from": "aggregator", "to": "windows", "label": "windows", "variant": "emphasis"},
+    {"from": "pilot", "to": "windows", "label": "windows", "variant": "emphasis"},
+    {"from": "windows", "to": "detector", "label": "one at a time", "variant": "emphasis"},
+    {"from": "detector", "to": "alerts", "label": "model alerts", "variant": "emphasis"},
+    {"from": "sdk", "to": "alerts", "label": "rule alerts", "route": "top-channel", "fromSide": "top", "toSide": "top"},
+    {"from": "alerts", "to": "dashboard", "label": "alerts", "variant": "emphasis"}
+  ],
+  "cards": [
+    {"dot": "cyan", "title": "Pick a mode", "items": ["The Prometheus overlay replaces the aggregator with the pilot", "The pilot writes its own stream, prometheus-system-fingerprints"]},
+    {"dot": "amber", "title": "Rule alerts skip the model", "items": ["Logs at ERROR or above", "Business metrics outside the range you send"]}
+  ]
+}

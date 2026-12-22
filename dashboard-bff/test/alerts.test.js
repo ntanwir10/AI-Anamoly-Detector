@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { on, once } from "node:events";
 import { createServer } from "node:net";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -60,7 +60,7 @@ test("Redis alert delivery replays retained history and recovers readiness", { t
 
   const startBff = (port) => start(t, process.execPath, [entry], {
     ...process.env, REDIS_HOST: host, REDIS_PORT: String(redisPort), WS_HOST: host, WS_PORT: String(port),
-    FINGERPRINT_STREAM: "system-fingerprints",
+    FINGERPRINT_STREAM: "system-fingerprints", HEARTBEAT_MS: "500",
   });
   const port = await availablePort();
   const bff = startBff(port);
@@ -107,7 +107,11 @@ test("Redis alert delivery replays retained history and recovers readiness", { t
   assert.equal(await healthStatus(), 200);
 
   const socket = await openSocket();
-  const live = once(socket, "message");
+  const live = (async () => {
+    for await (const [data] of on(socket, "message")) {
+      if (JSON.parse(data).type !== "heartbeat") return [data];
+    }
+  })();
   const message = "test-only-payload-redaction-marker";
   const provenance = { kind: "rule", source: "model", fingerprint_id: "55-0" };
   const alertId = await publisher.xAdd(alertStream, "1-0", { message, severity: "high", ...provenance }, retained);
@@ -123,6 +127,8 @@ test("Redis alert delivery replays retained history and recovers readiness", { t
     assert.equal(response.headers.get("cache-control"), "no-store");
   }
   assert.ok(!bff.output().includes(message));
+  const [heartbeat] = await once(socket, "message", { signal: AbortSignal.timeout(2000) });
+  assert.deepEqual(JSON.parse(heartbeat), { type: "heartbeat" });
 
   const fingerprints = publisher.multi();
   for (let n = 1; n <= 104; n += 1) {

@@ -9,6 +9,8 @@ from sklearn.ensemble import IsolationForest
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis-stack")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+# A hosted Redis supplies REDIS_URL with its password, and rediss:// for TLS.
+REDIS_URL = os.getenv("REDIS_URL") or f"redis://{REDIS_HOST}:{REDIS_PORT}"
 
 DEFAULT_STREAM = "system-fingerprints"
 STREAM_KEY = os.getenv("FINGERPRINT_STREAM", DEFAULT_STREAM)
@@ -197,7 +199,7 @@ def consume(r: redis.Redis, training_target: int):
 
 
 def main():
-    r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+    r = redis.Redis.from_url(REDIS_URL, decode_responses=True)
     training_target = min(600, max(4, int(os.getenv("TRAINING_TARGET", "8"))))
     while True:
         try:

@@ -1,20 +1,35 @@
 # Architecture
 
-The demo generator calls the Flask relay, which forwards requests to the demo application and records the observed status, endpoint, and duration bucket. Ingested SDK application metrics update the same request sketches. A separate Prometheus mode derives windows from a selected upstream HTTP counter. Each mode feeds the same versioned detector interface.
+The demo generator calls the Flask relay, which forwards requests to the demo application and records the observed status and endpoint. Only the SDK collector records duration buckets. Ingested SDK application metrics update the same request sketches. A separate Prometheus mode derives windows from a selected upstream HTTP counter. Each mode feeds the same versioned detector interface.
 
-```mermaid
-flowchart LR
-    Generator --> Relay --> Application
-    Relay --> Sketches
-    SDK --> Collector --> Sketches
-    Sketches --> Aggregator --> Windows
-    Prometheus --> Pilot --> Windows
-    Windows --> Detector --> Alerts
-    Collector --> Alerts
-    Alerts --> BFF --> Dashboard
-    Windows --> BFF
-    Sketches --> BFF
-```
+### Default stack
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/architecture-system-dark.svg">
+  <img alt="Default stack: service-a calls service-b through data-collector, which counts requests in Redis sketches. The aggregator turns counts into windows, ai-service reads them and writes alerts, and dashboard-bff sends alerts and metrics to the dashboard." src="images/architecture-system-light.svg">
+</picture>
+
+Arrows follow the data. Every sketch, stream, and key is in one Redis container.
+
+### Input modes
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/architecture-inputs-dark.svg">
+  <img alt="Three inputs. The SDK collector and the demo relay count into Redis sketches, which the aggregator turns into windows. The Prometheus pilot writes windows directly. ai-service reads the windows and writes alerts. The SDK collector can also write rule alerts." src="images/architecture-inputs-light.svg">
+</picture>
+
+The Prometheus overlay replaces the aggregator with the pilot, which writes `prometheus-system-fingerprints` instead of `system-fingerprints`.
+
+### Live demo on Vercel
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/architecture-vercel-dark.svg">
+  <img alt="Vercel layout: one Daemon runs service-a, service-b, data-collector, aggregator, and ai-service and stores its data in Redis Cloud. dashboard-bff reads Redis and serves the browser, which loads dashboard-ui as static files." src="images/architecture-vercel-light.svg">
+</picture>
+
+Every part of the pipeline runs in one Daemon, which cannot receive traffic. See the [Vercel guide](../deployments/vercel/README.md).
+
+The diagrams are drawn from `docs/images/architecture-*.json`. The first two list the source lines behind each box.
 
 The Python aggregator owns the SDK-backed stream. The Prometheus overlay selects the pilot’s own stream and checkpoint. Collector rules can send alerts independently of model warm-up. The BFF serves retained alerts over HTTP and tails the same Redis stream for live WebSockets.
 

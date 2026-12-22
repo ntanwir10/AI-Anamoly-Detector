@@ -10,6 +10,9 @@ import "./styles.css";
 
 const endpoints = dashboardEndpoints(window.location, process.env.REACT_APP_BFF_URL);
 const POLL_MS = 5000;
+// The backend sends a heartbeat every 5 seconds. Stay under the 20 seconds without alerts that end an
+// outage, or a dead connection would look like a recovery.
+const SILENCE_MS = 15_000;
 
 const SOURCE_STATUS = {
   baseline: "Collecting baseline",
@@ -44,6 +47,7 @@ function useAlerts() {
     let liveCursor = null;
     let socket;
     let reconnectTimer;
+    let silenceTimer;
     let reconnectDelay = 1000;
 
     const loadHistory = async () => {
@@ -73,12 +77,18 @@ function useAlerts() {
 
     const connect = () => {
       socket = new WebSocket(endpoints.websocket);
+      const heard = () => {
+        clearTimeout(silenceTimer);
+        silenceTimer = setTimeout(drop, SILENCE_MS);
+      };
       socket.onopen = () => {
+        heard();
         reconnectDelay = 1000;
         setConnected(true);
         loadHistory();
       };
       socket.onmessage = (event) => {
+        heard();
         try {
           const alert = JSON.parse(event.data);
           if (!isAlert(alert)) return;
@@ -89,18 +99,27 @@ function useAlerts() {
           console.warn("Ignored malformed alert frame");
         }
       };
-      socket.onclose = () => {
+      const lost = () => {
+        clearTimeout(silenceTimer);
         historySynchronized = false;
         setConnected(false);
         if (!historyRequest) loadHistory();
         reconnectTimer = setTimeout(connect, reconnectDelay);
         reconnectDelay = Math.min(reconnectDelay * 2, 10000);
       };
+      socket.onclose = lost;
+      const drop = () => {
+        // A dead connection may never report that it closed.
+        socket.onopen = socket.onmessage = socket.onclose = null;
+        socket.close();
+        lost();
+      };
     };
     connect();
 
     return () => {
       clearTimeout(reconnectTimer);
+      clearTimeout(silenceTimer);
       historyRequest?.abort();
       socket.onopen = socket.onmessage = socket.onclose = null;
       socket.close();

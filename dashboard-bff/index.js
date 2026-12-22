@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import express from "express";
 import { WebSocket, WebSocketServer } from "ws";
@@ -22,9 +23,14 @@ app.use((req, res, next) => {
 });
 const wsPort = parseInt(process.env.WS_PORT || "8080", 10);
 
-const server = app.listen(wsPort, process.env.WS_HOST, () => {
-  console.log(`dashboard-bff listening on ${wsPort}`);
-});
+const server = createServer(app);
+// Vercel imports the server and does the listening itself.
+if (!process.env.VERCEL) {
+  server.listen(wsPort, process.env.WS_HOST, () => {
+    console.log(`dashboard-bff listening on ${wsPort}`);
+  });
+}
+export default server;
 
 // WebSocket server
 const wss = new WebSocketServer({ server });
@@ -55,7 +61,8 @@ const readBlockMs = 1000;
 const redisHost = process.env.REDIS_HOST || "redis-stack";
 const redisPort = parseInt(process.env.REDIS_PORT || "6379", 10);
 const redisClient = createClient({
-  url: `redis://${redisHost}:${redisPort}`,
+  // A hosted Redis supplies REDIS_URL with its password, and rediss:// for TLS.
+  url: process.env.REDIS_URL || `redis://${redisHost}:${redisPort}`,
   disableOfflineQueue: true,
 });
 const alertReader = redisClient.duplicate();
@@ -80,6 +87,13 @@ function markAlertReaderUnavailable() {
 setInterval(() => {
   if (lastAlertRead !== -Infinity && !alertReaderHealthy()) markAlertReaderUnavailable();
 }, readBlockMs).unref();
+
+// A connection can die without either side being told. The dashboard reconnects when these stop.
+setInterval(() => {
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) client.send('{"type":"heartbeat"}');
+  }
+}, Number(process.env.HEARTBEAT_MS) || 5_000).unref();
 
 function normalizeAlert({ id, message: fields }) {
   const timestamp = new Date(Number(id.split("-")[0]));

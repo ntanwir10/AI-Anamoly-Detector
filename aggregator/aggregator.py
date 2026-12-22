@@ -6,6 +6,8 @@ import redis
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis-stack")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+# A hosted Redis supplies REDIS_URL with its password, and rediss:// for TLS.
+REDIS_URL = os.getenv("REDIS_URL") or f"redis://{REDIS_HOST}:{REDIS_PORT}"
 INTERVAL_SECONDS = max(1, int(os.getenv("INTERVAL_SECONDS", "5")))
 
 IMPORTANT_ENDPOINTS = (
@@ -71,7 +73,7 @@ def write_window(r: redis.Redis, previous, current):
 
 
 def main():
-    r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+    r = redis.Redis.from_url(REDIS_URL, decode_responses=True)
     previous = None
     print("Aggregator waiting for two valid Redis sketch snapshots.")
     while True:

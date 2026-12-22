@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "backend": { "root": "dashboard-bff", "framework": "express", "entrypoint": "index.js" },
+    "dashboard": { "root": "dashboard-ui", "framework": "create-react-app" }
+  },
+  "rewrites": [
+    { "source": "/(api/.*|redis-data|health|ws)", "destination": { "service": "backend" } },
+    { "source": "/(.*)", "destination": { "service": "dashboard" } }
+  ],
+  "daemons": {
+    "pipeline": {
+      "root": ".",
+      "entrypoint": "deployments/vercel/Dockerfile",
+      "instances": { "iad1": 1 },
+      "resources": { "requests": { "memory": "1Gi" } }
+    }
+  }
+}

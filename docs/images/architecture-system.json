@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Anomaly detector: default Docker Compose stack",
+    "locale": "en",
+    "output": "system.html",
+    "quality_profile": "showcase",
+    "repository": {"url": "https://github.com/ntanwir10/AI-Anamoly-Detector.git", "revision": "b3740aa5b2803709482802bdbdca73ecba14d52e"}
+  },
+  "components": [
+    {"id": "service-a", "type": "backend", "label": "service-a", "sublabel": "demo traffic loop", "pos": [40, 40], "size": [150, 64], "sources": [{"path": "service-a/index.js", "line": 13, "end_line": 28}]},
+    {"id": "collector", "type": "backend", "label": "data-collector", "sublabel": "Flask relay :4000", "pos": [330, 40], "size": [150, 64], "sources": [{"path": "data-collector/collector.py", "line": 123, "end_line": 193}]},
+    {"id": "service-b", "type": "backend", "label": "service-b", "sublabel": "demo app :3000", "pos": [620, 40], "size": [150, 64], "sources": [{"path": "service-b/index.js", "line": 30, "end_line": 109}]},
+    {"id": "sketches", "type": "database", "label": "Request sketches", "sublabel": "Redis Count-Min", "pos": [330, 190], "size": [150, 64], "sources": [{"path": "data-collector/collector.py", "line": 31, "end_line": 39}]},
+    {"id": "aggregator", "type": "backend", "label": "aggregator", "sublabel": "every 5 s by default", "pos": [620, 190], "size": [150, 64], "sources": [{"path": "aggregator/aggregator.py", "line": 30, "end_line": 86}]},
+    {"id": "windows", "type": "messagebus", "label": "system-fingerprints", "sublabel": "Redis Stream, max 600", "pos": [910, 190], "size": [160, 64], "sources": [{"path": "aggregator/aggregator.py", "line": 59, "end_line": 70}]},
+    {"id": "detector", "type": "backend", "label": "ai-service", "sublabel": "rules + IsolationForest", "pos": [910, 360], "size": [160, 64], "sources": [{"path": "ai-service/detector.py", "line": 89, "end_line": 104}, {"path": "ai-service/detector.py", "line": 129, "end_line": 196}]},
+    {"id": "alerts", "type": "messagebus", "label": "anomaly-alerts", "sublabel": "Redis Stream, max 100", "pos": [620, 360], "size": [150, 64], "sources": [{"path": "ai-service/detector.py", "line": 158, "end_line": 169}]},
+    {"id": "status", "type": "database", "label": "Detector status", "sublabel": "Redis key, expires", "pos": [620, 490], "size": [150, 64], "sources": [{"path": "ai-service/detector.py", "line": 193, "end_line": 195}]},
+    {"id": "bff", "type": "backend", "label": "dashboard-bff", "sublabel": "Express + ws :8080", "pos": [330, 360], "size": [150, 64], "sources": [{"path": "dashboard-bff/index.js", "line": 110, "end_line": 142}, {"path": "dashboard-bff/index.js", "line": 203, "end_line": 265}, {"path": "dashboard-bff/index.js", "line": 268, "end_line": 276}]},
+    {"id": "dashboard", "type": "frontend", "label": "dashboard-ui", "sublabel": "React :3001", "pos": [40, 360], "size": [150, 64], "sources": [{"path": "dashboard-ui/src/alert-feed.js", "line": 1, "end_line": 15}, {"path": "dashboard-ui/src/index.js", "line": 49, "end_line": 100}]}
+  ],
+  "connections": [
+    {"from": "service-a", "to": "collector", "label": "HTTP", "variant": "emphasis"},
+    {"from": "collector", "to": "service-b", "label": "forwards HTTP", "variant": "emphasis"},
+    {"from": "collector", "to": "sketches", "label": "CMS.INCRBY", "variant": "emphasis"},
+    {"from": "sketches", "to": "aggregator", "label": "CMS.QUERY", "variant": "emphasis"},
+    {"from": "aggregator", "to": "windows", "label": "XADD window", "variant": "emphasis"},
+    {"from": "windows", "to": "detector", "label": "XREAD", "variant": "emphasis"},
+    {"from": "detector", "to": "alerts", "label": "XADD alert", "variant": "emphasis"},
+    {"from": "alerts", "to": "bff", "label": "XREAD", "variant": "emphasis"},
+    {"from": "bff", "to": "dashboard", "label": "WebSocket, HTTP", "variant": "emphasis"},
+    {"from": "sketches", "to": "bff", "label": "CMS.QUERY"},
+    {"from": "windows", "to": "bff", "label": "XREVRANGE", "fromSide": "bottom", "toSide": "top"},
+    {"from": "detector", "to": "status", "label": "SET", "fromSide": "bottom", "toSide": "right"},
+    {"from": "status", "to": "bff", "label": "GET", "fromSide": "left", "toSide": "bottom"}
+  ],
+  "cards": [
+    {"dot": "cyan", "title": "How to read it", "items": ["Arrows follow the data, not who opens the connection", "All sketches, streams and keys live in one Redis container"]},
+    {"dot": "emerald", "title": "Detection", "items": ["At least half of requests failing counts as an outage, even during warm-up", "Other anomalies need two unusual windows in a row"]},
+    {"dot": "slate", "title": "Left out", "items": ["The relay also records service pairs in a Cuckoo filter", "The detector also saves its training state in Redis", "Optional SDK, Prometheus and RedisGears profiles"]}
+  ]
+}
