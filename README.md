@@ -4,6 +4,30 @@ A Redis-backed anomaly detection demo for HTTP services. RedisBloom sketches sum
 
 Built for the **Beyond the Cache** prompt. [Redis AI Challenge](https://dev.to/challenges/redis-2025-07-23)
 
+## Live demo
+
+**[anomaly-detector-sigma.vercel.app](https://anomaly-detector-sigma.vercel.app)**
+
+The traffic is simulated: nine minutes of normal requests, then one minute of failures. The detector is the real one. On the free plan the pipeline stops when its monthly quota runs out, and the dashboard then reports that the detector is not running or has no recent traffic.
+
+![Dashboard during an outage: a red banner says at least half of requests are failing, above the incident list and traffic charts](docs/images/dashboard-outage.png)
+
+<details>
+<summary>The same dashboard in normal operation</summary>
+
+![Dashboard in normal operation: the banner says no problems detected](docs/images/dashboard-normal.png)
+
+</details>
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-system-dark.svg">
+  <img alt="Default stack: service-a calls service-b through data-collector, which counts requests in Redis sketches. The aggregator turns counts into windows, ai-service reads them and writes alerts, and dashboard-bff sends alerts and metrics to the dashboard." src="docs/images/architecture-system-light.svg">
+</picture>
+
+[Architecture and Redis data model](docs/ARCHITECTURE.md) covers the SDK and Prometheus inputs.
+
 ## Choose a mode
 
 | Mode | Use it to | Entry point |
@@ -11,6 +35,7 @@ Built for the **Beyond the Cache** prompt. [Redis AI Challenge](https://dev.to/c
 | Local demo | Watch seeded traffic warm the detector, then switch to a reproducible failure scenario | [Quick start](#quick-start) |
 | Local SDK profile | Try application, business, and log ingestion with synthetic data | [Integration guide](INTEGRATION_GUIDE.md) |
 | Single-host HTTPS | Run SDK ingestion and the dashboard behind authenticated TLS ingress with private Redis | [Deployment guide](deployments/README.md) |
+| Vercel demo | Host the whole demo on Vercel with Redis Cloud | [Vercel guide](deployments/vercel/README.md) |
 | Deployment check | Pass or fail a deploy on whether errors went up. One command, no Redis or dashboard | [Deployment check](deploy-check/README.md) |
 | Prometheus pilot | Feed observed HTTP counter deltas to a separate detector checkpoint | [Prometheus overlay](deployments/README.md#prometheus-pilot) |
 | RedisGears showcase | Run a separate, one-shot fingerprint example | [Optional Gears demo](#optional-gears-demo) |

@@ -1,0 +1,224 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Live demo on Vercel",
+    "locale": "en",
+    "output": "vercel.html",
+    "quality_profile": "showcase"
+  },
+  "components": [
+    {
+      "id": "service-a",
+      "type": "backend",
+      "label": "service-a",
+      "sublabel": "demo traffic loop",
+      "pos": [
+        40,
+        70
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "service-b",
+      "type": "backend",
+      "label": "service-b",
+      "sublabel": "demo app",
+      "pos": [
+        40,
+        200
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "collector",
+      "type": "backend",
+      "label": "data-collector",
+      "sublabel": "Flask relay",
+      "pos": [
+        300,
+        135
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "aggregator",
+      "type": "backend",
+      "label": "aggregator",
+      "sublabel": "every 5 s",
+      "pos": [
+        300,
+        265
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "detector",
+      "type": "backend",
+      "label": "ai-service",
+      "sublabel": "detector",
+      "pos": [
+        300,
+        395
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "redis",
+      "type": "database",
+      "label": "Redis Cloud",
+      "sublabel": "counts, windows, alerts",
+      "pos": [
+        680,
+        135
+      ],
+      "size": [
+        170,
+        324
+      ]
+    },
+    {
+      "id": "backend",
+      "type": "backend",
+      "label": "dashboard-bff",
+      "sublabel": "Express function",
+      "pos": [
+        1010,
+        187
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "dashboard",
+      "type": "frontend",
+      "label": "dashboard-ui",
+      "sublabel": "static React build",
+      "pos": [
+        1010,
+        343
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "browser",
+      "type": "external",
+      "label": "Browser",
+      "sublabel": "public, read-only",
+      "pos": [
+        1340,
+        187
+      ],
+      "size": [
+        150,
+        220
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Vercel Daemon: pipeline (no inbound traffic)",
+      "wraps": [
+        "service-a",
+        "service-b",
+        "collector",
+        "aggregator",
+        "detector"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "Vercel Services",
+      "wraps": [
+        "backend",
+        "dashboard"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "service-a",
+      "to": "collector",
+      "label": "HTTP",
+      "variant": "emphasis"
+    },
+    {
+      "from": "collector",
+      "to": "service-b",
+      "label": "forwards"
+    },
+    {
+      "from": "collector",
+      "to": "redis",
+      "label": "adds counts",
+      "variant": "emphasis"
+    },
+    {
+      "from": "aggregator",
+      "to": "redis",
+      "label": "counts in, windows out",
+      "variant": "emphasis"
+    },
+    {
+      "from": "detector",
+      "to": "redis",
+      "label": "windows in, alerts out",
+      "variant": "emphasis"
+    },
+    {
+      "from": "redis",
+      "to": "backend",
+      "label": "read only",
+      "variant": "emphasis"
+    },
+    {
+      "from": "backend",
+      "to": "browser",
+      "label": "WebSocket, HTTP",
+      "variant": "emphasis"
+    },
+    {
+      "from": "dashboard",
+      "to": "browser",
+      "label": "page files"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "One worker",
+      "items": [
+        "All five parts share one container and restart together",
+        "Nothing on the internet can call the collector"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Demo cycle",
+      "items": [
+        "Nine minutes of normal traffic, then one minute of failures"
+      ]
+    }
+  ]
+}

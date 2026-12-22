@@ -8,6 +8,8 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis-stack")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+# A hosted Redis supplies REDIS_URL with its password, and rediss:// for TLS.
+REDIS_URL = os.getenv("REDIS_URL") or f"redis://{REDIS_HOST}:{REDIS_PORT}"
 DEMO_UPSTREAM_URL = os.getenv("DEMO_UPSTREAM_URL", "").rstrip("/")
 
 app = Flask(__name__)
@@ -19,8 +21,8 @@ HOP_HEADERS = {
 
 
 def get_redis_client() -> redis.Redis:
-    return redis.Redis(
-        host=REDIS_HOST, port=REDIS_PORT, decode_responses=True,
+    return redis.Redis.from_url(
+        REDIS_URL, decode_responses=True,
         socket_connect_timeout=2, socket_timeout=2,
     )
 
