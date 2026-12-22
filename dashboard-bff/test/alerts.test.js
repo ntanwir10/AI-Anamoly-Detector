@@ -4,7 +4,7 @@ import { on, once } from "node:events";
 import { createServer } from "node:net";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createClient } from "redis";
 import { WebSocket } from "ws";
 
@@ -129,6 +129,18 @@ test("Redis alert delivery replays retained history and recovers readiness", { t
   assert.ok(!bff.output().includes(message));
   const [heartbeat] = await once(socket, "message", { signal: AbortSignal.timeout(2000) });
   assert.deepEqual(JSON.parse(heartbeat), { type: "heartbeat" });
+
+  // Vercel imports the server and can hand it a request at once.
+  const importedPort = await availablePort();
+  const imported = start(t, process.execPath, ["--input-type=module", "-e", `
+    const { default: server } = await import(${JSON.stringify(pathToFileURL(entry).href)});
+    server.listen(${importedPort}, "${host}", async () => {
+      const { status } = await fetch("http://${host}:${importedPort}/health");
+      console.log("first request " + status);
+    });
+  `], { ...process.env, VERCEL: "1", REDIS_URL: `redis://${host}:${redisPort}` });
+  await eventually(() => /first request \d/.test(imported.output()), imported.output);
+  assert.match(imported.output(), /first request 200/);
 
   const fingerprints = publisher.multi();
   for (let n = 1; n <= 104; n += 1) {

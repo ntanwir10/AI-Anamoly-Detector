@@ -334,3 +334,11 @@ function validStreamId(id) {
     && /^(0|[1-9][0-9]{0,19})-(0|[1-9][0-9]{0,19})$/.test(id)
     && id.split("-").every((part) => BigInt(part) <= 18446744073709551615n);
 }
+
+// Vercel hands over a request as soon as this file has loaded, so connect first. If Redis is down,
+// give up after 5 seconds and let the routes report it.
+if (process.env.VERCEL) {
+  for (let tries = 0; tries < 100 && !(redisClient.isReady && alertReaderHealthy()); tries += 1) {
+    await delay(50);
+  }
+}
